@@ -204,8 +204,8 @@ test('WorkspaceModal and MainPanel render full component trees cleanly with read
   const psSwitch = switches.find((s) => String(s.props['aria-label']).includes('photoshop'));
   assert.equal(psSwitch.props['aria-checked'], 'false', 'photoshop switch reflects disabled rule');
   const comfySwitch = switches.find((s) => String(s.props['aria-label']).includes('comfy'));
-  assert.equal(comfySwitch.props.disabled, true, 'globally-disabled comfy switch is greyed/disabled');
-  assert.equal(comfySwitch.props['aria-checked'], 'false', 'globally-disabled comfy switch reads off, not enabled');
+  assert.equal(comfySwitch.props.disabled, false, 'globally-disabled comfy switch stays interactive in workspace modal');
+  assert.equal(comfySwitch.props['aria-checked'], 'true', 'globally-disabled comfy switch shows local rule value (not locally disabled)');
 
   // No native <select> remains in modal or any main-panel tab (custom portal Dropdown replaces them).
   assert.equal(hookRt.collect(renderedOverlay, (n) => n.type === 'select').length, 0, 'modal uses custom Dropdown, zero native select');
@@ -368,8 +368,8 @@ test('group header switch can disable group containing globally-disabled member;
   await new Promise((r) => setTimeout(r, 40));
   const batchCall = mutateBodies.find((b) => b.action === 'groupBatch');
   assert.ok(batchCall, 'group batch action dispatched');
-  assert.equal(batchCall.enabled, false, 'clicking group switch sends disable (not trapped in enable-only)');
-  assert.deepEqual(batchCall.memberIds.sort(), ['mcp:photoshop'], 'disable batch skips globally-disabled member');
+  assert.equal(batchCall.enabled, false, 'clicking group switch sends disable');
+  assert.deepEqual(batchCall.memberIds.sort(), ['mcp:comfy', 'mcp:photoshop'], 'group batch applies to same full member set for both enable and disable');
 
   // Preset editor draft mode: globally-disabled mcp:comfy must remain editable so user can remove it from draft.
   s = createPreset(s, { name: '含全局停用项预设', disabledIds: ['mcp:comfy'] }).store;
@@ -385,6 +385,83 @@ test('group header switch can disable group containing globally-disabled member;
   comfySwitch.props.onClick({ stopPropagation() {} });
   const draft = mcontroller.state.getSnapshot().presetDrafts['p-1'];
   assert.ok(draft && !draft.disabledIds.includes('mcp:comfy'), 'user can remove globally-disabled item from preset draft');
+});
+
+test('preset editor exposes group tri-state switch that edits draft only; global-off member keeps local rule value across global toggle', async () => {
+  buildClient();
+  const code = readFileSync(resolve(root, 'client.js'), 'utf8');
+  const hookRt = createHookRuntime();
+  let factory = null;
+
+  let s = emptyStore();
+  const g = createGroup(s, 'Comfy UI');
+  s = moveMemberToGroup(g.store, 'mcp:photoshop', g.group.id);
+  s = moveMemberToGroup(s, 'mcp:comfy', g.group.id);
+  // Local rule disables photoshop; comfy is globally off but locally enabled.
+  s = toggleTopObject(s, 'D:\\DSH Workspaces\\dsh-focused-workspaces', 'mcp:photoshop', false);
+  s = createPreset(s, { name: '草稿组测试', disabledIds: [] }).store;
+  const serverData = makeServerData(s);
+
+  const mutateBodies = [];
+  const fetchMock = async (url, init) => {
+    if (init?.method === 'POST') mutateBodies.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ ok: true, data: serverData }) };
+  };
+  const context = vm.createContext({
+    window: { __ModuleLoader__: { load(def) { if (def.id === 'dsh-focused-workspaces') factory = def.factory; } } },
+    console: { warn() {}, error() {} },
+    document: { baseURI: 'http://127.0.0.1:63622/', addEventListener() {}, removeEventListener() {} },
+    HTMLElement: class {},
+    URL, setTimeout, clearTimeout, fetch: fetchMock,
+  });
+  vm.runInContext(code, context);
+  const plugin = factory((id) => (id === 'react' ? hookRt.ReactShim : id === 'react-dom' ? { createPortal: (n) => n } : {}));
+  const registrations = new Map();
+  const ctx = {
+    locale: { register() { return () => {}; }, bind() { return (k) => flatZh[k] ?? k; } },
+    slots: {
+      inject(name, cb) { cb(); },
+      register(opts, comp) { registrations.set(`${opts.name}|${opts.id ?? opts.key}`, { opts, comp }); return () => {}; },
+    },
+    effect(fn) { fn(); return () => {}; },
+    inject(deps, cb) { cb(ctx); },
+    contextMenus: { register() { return () => {}; } },
+    get() { return undefined; },
+  };
+  plugin.apply(ctx);
+  const t = (key) => flatZh[key] ?? key;
+
+  // Workspace modal: partial tri-state from local rule value; group click enables all locally.
+  const overlay = registrations.get('shell.overlay|dsh-focused-workspaces');
+  const wcontroller = overlay.opts.inject().controller;
+  await wcontroller.load(true);
+  wcontroller.openDialog('ws-1', '本项目', 'D:\\DSH Workspaces\\dsh-focused-workspaces');
+  await new Promise((r) => setTimeout(r, 20));
+  let tree = hookRt.expand(hookRt.ReactShim.createElement(overlay.comp, { ...overlay.opts.inject(), t }));
+  const groupNode = hookRt.collect(tree, (n) => n.props?.['data-group-key'] === g.group.id)[0];
+  const groupSwitch = hookRt.collect(groupNode, (n) => n.props?.role === 'switch' && String(n.props['aria-label']).includes('整组'))[0];
+  assert.equal(groupSwitch.props['aria-checked'], 'mixed', '1 of 2 locally enabled -> indeterminate tri-state');
+  groupSwitch.props.onClick({ stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 40));
+  const liveBatch = mutateBodies.find((b) => b.action === 'groupBatch');
+  assert.ok(liveBatch && liveBatch.enabled === true);
+  assert.deepEqual(liveBatch.memberIds.sort(), ['mcp:comfy', 'mcp:photoshop']);
+
+  // Preset editor: group switch exists and mutates draft only (no /mutate groupBatch request).
+  mutateBodies.length = 0;
+  const main = registrations.get('main|focused-workspaces');
+  const mcontroller = main.opts.inject().controller;
+  mcontroller.state.set({ ...mcontroller.state.getSnapshot(), mainTab: 'presets', selectedPresetId: 'p-1', data: serverData, status: 'ready' });
+  tree = hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  const presetGroupNode = hookRt.collect(tree, (n) => n.props?.['data-group-key'] === g.group.id)[0];
+  const presetGroupSwitch = hookRt.collect(presetGroupNode, (n) => n.props?.role === 'switch' && String(n.props['aria-label']).includes('整组'))[0];
+  assert.ok(presetGroupSwitch, 'preset editor group header renders group bulk switch');
+  assert.equal(presetGroupSwitch.props['aria-checked'], 'true', 'preset draft empty disabledIds -> group switch on');
+  presetGroupSwitch.props.onClick({ stopPropagation() {} });
+  const draft = mcontroller.state.getSnapshot().presetDrafts['p-1'];
+  assert.deepEqual([...draft.disabledIds].sort(), ['mcp:comfy', 'mcp:photoshop'], 'group click adds all group members to preset draft disabledIds');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mutateBodies.filter((b) => b.action === 'groupBatch').length, 0, 'group switch in preset editor edits draft only until Save preset');
 });
 
 test('search expands manually collapsed groups in modal and IME composing Enter does not submit group create modal', async () => {

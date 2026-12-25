@@ -55,24 +55,25 @@ function ObjectDetail({ obj, t, query = '' }) {
   return h('div', { className: 'fw-item-detail' }, blocks.length ? blocks : h('div', { className: 'fw-muted' }, t('empty.summary')));
 }
 
-export function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = '', lockGlobalOff = true }) {
+export function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = '' }) {
   const [manualExpanded, setManualExpanded] = React.useState(null);
   const q = query.trim().toLowerCase();
   const skillHit = Boolean(q) && (obj.skillItems ?? []).some((it) =>
     it.name.toLowerCase().includes(q) || String(it.description ?? '').toLowerCase().includes(q));
   const expanded = manualExpanded === null ? skillHit : manualExpanded;
-  // Live mode mirrors effective state; draft mode edits the draft disabledIds list directly so global-off items can be removed.
-  const switchChecked = lockGlobalOff ? (obj.globalEnabled !== false && !disabledHere) : !disabledHere;
+  // Switch always mirrors the stored local rule value; global source-off only adds a status badge and hint.
+  const switchChecked = !disabledHere;
   const approxTokens = obj.chars > 0 ? Math.round(obj.chars / 4) : 0;
-  const globalOffHint = lockGlobalOff && obj.globalEnabled === false
-    ? (!disabledHere ? t('switch.ruleKeptGlobalOff') : (obj.globalNote || t('badge.sourceOff')))
+  const globalOff = obj.globalEnabled === false;
+  const globalOffHint = globalOff
+    ? (!disabledHere ? t('switch.ruleKeptGlobalOff') : t('switch.localDisabledGlobalOff'))
     : '';
 
   return h('div', { className: `fw-item${switchChecked ? '' : ' fw-item-off'}`, 'data-object-id': obj.id },
     h('div', { className: 'fw-item-main' },
       h(Switch, {
         checked: switchChecked,
-        disabled: lockGlobalOff && obj.globalEnabled === false,
+        disabled: Boolean(obj.missing),
         label: `${t('switch.label')}${obj.title}`,
         title: globalOffHint || (switchChecked ? t('switch.enabled') : t('switch.disabled')),
         onChange: (next) => onToggle(obj.id, next),
@@ -82,13 +83,13 @@ export function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = ''
           obj.title,
           obj.kind !== 'bundle' ? h(Badge, { tone: 'muted', style: { marginLeft: 6 } }, t(`kind.${obj.kind}`)) : null,
           groupTag ? h(Badge, { tone: 'muted', title: groupTag }, groupTag) : null,
-          obj.globalEnabled === false ? h(Badge, { tone: 'warn', title: globalOffHint || obj.globalNote }, t('badge.sourceOff')) : null,
+          globalOff ? h(Badge, { tone: 'warn', title: globalOffHint || obj.globalNote }, t('badge.sourceOff')) : null,
           obj.missing ? h(Badge, { tone: 'warn' }, t('badge.missing')) : null,
         ),
         h('div', { className: 'fw-item-sub' },
           countSummary(obj, t),
           approxTokens ? ` · ≈ ${approxTokens} tokens` : '',
-          lockGlobalOff && obj.globalEnabled === false && !disabledHere ? ` · ${t('switch.resumeAfterGlobal')}` : '',
+          globalOff && !disabledHere ? ` · ${t('switch.resumeAfterGlobal')}` : '',
         ),
       ),
       h('div', { className: 'fw-item-right' },
@@ -103,15 +104,15 @@ export function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = ''
 }
 
 /**
- * Shared switch tree/list used by WorkspaceModal (live switches, group batch) and PresetEditor (draft switches).
+ * Shared switch tree/list used by WorkspaceModal (live rule edits) and PresetEditor (draft edits).
+ * Both bind switches to local rule values; global-off sources never rewrite the switch.
  * In group view, group headers separate expand/collapse (left button) from tri-state switch (right Switch).
  * The ungrouped section never has a bulk switch.
  */
 export function ObjectSwitches({
-  data, disabledIds, onToggleObject, onGroupBatch, showGroupSwitch = false,
-  initialView = 'group', filterLabelKey = 'filter.onlyDisabled', t, mode = 'live',
+  data, disabledIds, onToggleObject, onGroupBatch, showGroupSwitch = false, groupSwitchTitle = '',
+  initialView = 'group', filterLabelKey = 'filter.onlyDisabled', t,
 }) {
-  const lockGlobalOff = mode !== 'draft';
   const [query, setQuery] = React.useState('');
   const [onlyOff, setOnlyOff] = React.useState(false);
   const [viewMode, setViewMode] = React.useState(initialView);
@@ -125,7 +126,7 @@ export function ObjectSwitches({
   for (const g of groups) for (const id of g.memberIds ?? []) if (!memberGroup.has(id)) memberGroup.set(id, g);
 
   const matches = (obj) => {
-    if (onlyOff && !disabled.has(obj.id) && !(lockGlobalOff && obj.globalEnabled === false)) return false;
+    if (onlyOff && !disabled.has(obj.id) && obj.globalEnabled !== false) return false;
     const q = query.trim().toLowerCase();
     if (!q) return true;
     return [
@@ -141,7 +142,6 @@ export function ObjectSwitches({
     onToggle: onToggleObject,
     groupTag: showGroupTag ? (memberGroup.get(obj.id)?.name ?? null) : null,
     query,
-    lockGlobalOff,
     t,
   }));
 
@@ -153,11 +153,8 @@ export function ObjectSwitches({
     const open = isFiltering ? true : isOpen(key, openFallback);
     const filteredMembers = members.filter(matches);
     if (isFiltering && filteredMembers.length === 0) return null;
-    const switchable = lockGlobalOff ? members.filter((m) => m.globalEnabled !== false) : members;
-    const enabledInSwitchable = switchable.filter((m) => !disabled.has(m.id)).length;
-    const enabledCount = members.filter((m) => !disabled.has(m.id) && (lockGlobalOff ? m.globalEnabled !== false : true)).length;
-    // Tri-state tracks only switchable members so a globally-disabled member never traps the group in partial (enable-only) state.
-    const tri = switchable.length === 0 ? 'off' : (enabledInSwitchable === switchable.length ? 'on' : enabledInSwitchable === 0 ? 'off' : 'partial');
+    const enabledCount = members.filter((m) => !disabled.has(m.id)).length;
+    const tri = members.length === 0 ? 'off' : (enabledCount === members.length ? 'on' : enabledCount === 0 ? 'off' : 'partial');
     const triLabel = tri === 'on' ? t('groupTriAll') : tri === 'partial' ? t('groupTriPartial') : t('groupTriNone');
     const nextEnable = tri !== 'on';
     const groupOffCount = members.filter((m) => m.globalEnabled === false).length;
@@ -174,21 +171,18 @@ export function ObjectSwitches({
           showGroupSwitch && bulk ? h('span', { className: `fw-dot fw-dot-${tri}`, 'aria-hidden': 'true' }) : null,
           h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } }, title),
           h('span', { className: 'fw-muted', style: { fontSize: 12, fontWeight: 400 } },
-            bulk && showGroupSwitch
-              ? (members.length ? `${triLabel} · ${enabledCount}/${members.length}` : `${members.length} ${t('itemsUnit')}`)
+            bulk && showGroupSwitch && members.length
+              ? `${triLabel} · ${enabledCount}/${members.length}`
               : `${members.length} ${t('itemsUnit')}`),
           groupOffCount ? h('span', { className: 'fw-muted', style: { fontSize: 11, fontWeight: 400 } }, `· ${groupOffCount} ${t('globalOffSuffix')}`) : null,
         ),
         bulk && showGroupSwitch && onGroupBatch ? h(Switch, {
           checked: tri === 'on',
           indeterminate: tri === 'partial',
-          disabled: switchable.length === 0,
+          disabled: members.length === 0,
           label: `${title} ${nextEnable ? t('groupEnable') : t('groupDisable')}`,
-          title: nextEnable ? t('groupEnable') : t('groupDisable'),
-          onChange: (next) => onGroupBatch(
-            (next ? members : switchable).map((m) => m.id),
-            next,
-          ),
+          title: `${nextEnable ? t('groupEnable') : t('groupDisable')}${groupSwitchTitle ? ` · ${groupSwitchTitle}` : ''}`,
+          onChange: (next) => onGroupBatch(members.map((m) => m.id), next),
         }) : null,
       ),
       open ? h('div', { className: 'fw-group-body' },

@@ -1016,6 +1016,7 @@ window.__ModuleLoader__.load({
             onToggleObject,
             onGroupBatch,
             showGroupSwitch: true,
+            groupSwitchTitle: t('groupBatchHint'),
             initialView: 'group',
             filterLabelKey: 'filter.onlyDisabled',
             t,
@@ -1220,6 +1221,15 @@ window.__ModuleLoader__.load({
         onDraftChange({ disabledIds: [...next] });
       };
     
+      const toggleGroupDraft = (memberIds, enabled) => {
+        const next = new Set(draftIds);
+        for (const id of memberIds ?? []) {
+          if (enabled) next.delete(id);
+          else next.add(id);
+        }
+        onDraftChange({ disabledIds: [...next] });
+      };
+    
       const cleanName = draft.name.trim();
       const otherPresets = data.presets.filter((p) => p.id !== preset.id);
       const predictedName = cleanName ? uniquePresetName(otherPresets, cleanName) : '';
@@ -1290,8 +1300,15 @@ window.__ModuleLoader__.load({
         h('div', { className: 'fw-card' },
           h('div', { className: 'fw-card-body' },
             h(ObjectSwitches, {
-              data, disabledIds: draftIds, onToggleObject: toggleDraft, t,
-              showGroupSwitch: false, initialView: 'group', filterLabelKey: 'filter.onlyDisabledDraft', mode: 'draft',
+              data,
+              disabledIds: draftIds,
+              onToggleObject: toggleDraft,
+              onGroupBatch: toggleGroupDraft,
+              t,
+              showGroupSwitch: true,
+              groupSwitchTitle: t('presets.groupDraftHint'),
+              initialView: 'group',
+              filterLabelKey: 'filter.onlyDisabled',
             }),
           ),
         ),
@@ -1365,6 +1382,7 @@ window.__ModuleLoader__.load({
       groupTriAll: '全部启用',
       groupTriPartial: '部分启用',
       groupTriNone: '全部禁用',
+      groupBatchHint: '按本地规则批量启停；全局停用的成员在全局恢复后按本地结果生效',
       globalOffSuffix: '项来源全局已停用',
       noGroups: '还没有分组。可在左侧栏「专注工作区」面板的「分组」页创建和拖拽归类。',
       ownershipInDiag: '归属认领与关联矫正会全局生效 →',
@@ -1382,10 +1400,12 @@ window.__ModuleLoader__.load({
       unit: { tools: '工具', sections: '段提示词', contexts: '段上下文', skills: '技能', mcp: 'MCP' },
       empty: { summary: '当前未贡献可见工具或提示词', section: '当前分区没有符合条件的对象', group: '该分组暂无成员' },
       search: { placeholder: '搜索插件、技能或描述…', clear: '清除搜索', noResults: '没有匹配的条目' },
-      filter: { onlyDisabled: '只看已禁用或全局停用项', onlyDisabledDraft: '只看草稿中已禁用' },
+      filter: { onlyDisabled: '只看已禁用或全局停用项' },
       switch: {
-        label: '切换工作区启用状态：', enabled: '在此工作区启用中', disabled: '在此工作区已禁用（点击恢复）',
-        resumeAfterGlobal: '全局恢复后生效', ruleKeptGlobalOff: '工作区未禁用，全局恢复后自动生效',
+        label: '切换本地规则启用状态：', enabled: '本地已启用', disabled: '本地已禁用（点击恢复）',
+        resumeAfterGlobal: '当前暂不生效，全局恢复后自动生效',
+        ruleKeptGlobalOff: '本地已启用；来源全局已停用，当前暂不生效，全局恢复后自动生效',
+        localDisabledGlobalOff: '本地已禁用；来源全局已停用（全局恢复后仍保持本地禁用）',
       },
       migration: {
         mergedBody: '插件自带技能已改为随插件整包开关，旧的单技能禁用与分组残留引用已自动清理。',
@@ -1407,7 +1427,8 @@ window.__ModuleLoader__.load({
         boundDirs: '绑定目录',
         keepCustom: '解绑（保留清单为自定义规则）',
         noneBound: '暂无目录绑定此预设',
-        editHint: '名称与开关一起作为本地草稿，点击「保存预设」后一次性生效到绑定目录。',
+        editHint: '名称、单项开关与整组开关一起作为本地草稿，点击「保存预设」后一次性生效到绑定目录。',
+        groupDraftHint: '仅修改草稿，保存预设后生效；全局停用的成员在全局恢复后按本地结果生效',
         dirty: '未保存更改',
         saveDraft: '保存预设',
         discard: '放弃更改',
@@ -1438,7 +1459,7 @@ window.__ModuleLoader__.load({
     
       groupsPage: {
         title: '分组',
-        subtitle: '在这里整理分组归属与顺序；启停开关在各工作区的专注规则弹窗里设置。',
+        subtitle: '在这里整理分组归属与顺序；启停开关在工作区弹窗（直接生效）和预设编辑器（保存后生效）里设置。',
         create: '新建分组',
         createTitle: '新建分组',
         renameTitle: '重命名分组',
@@ -1501,6 +1522,16 @@ window.__ModuleLoader__.load({
         missingRefs: '规则中引用但当前缺失的对象（保留配置，不会误屏蔽其它项）',
         inventoryWarn: '采集警告',
         techTitle: '技术详情与运行记录',
+        perfTitle: '采集与运行耗时',
+        perfBuild: '最近一轮完整清单采集',
+        perfSkillReads: '技能目录读取（单轮次数 / 累计耗时）',
+        perfScopeCounts: '单轮覆盖（预设数 / 目录数）',
+        perfSurface: '提示词可见面装配（累计耗时）',
+        perfStaticScan: '归属预扫描与源码补全耗时',
+        perfReconcile: '运行时对账（累计次数 / 最近耗时）',
+        perfAgentCreated: '新会话门控绑定最慢单次耗时',
+        perfCacheHits: '库存缓存命中次数',
+        perfHint: '技能库存读取走不写入会话共享缓存、不挂目录监听器的只读路径，避免挤掉斜杠菜单与模型调用使用的技能热缓存。',
         linksTitle: 'MCP 与技能关联矫正',
         linksHint: '矫正 MCP 服务器或技能跟随哪个插件包启停。插件自带技能随整包开关（可选关联到其他包矫正归属），只有独立技能可设为“不关联插件包”单独管理。',
         linkToBundle: '关联到插件包',
@@ -1559,6 +1590,7 @@ window.__ModuleLoader__.load({
       groupTriAll: 'All enabled',
       groupTriPartial: 'Partly enabled',
       groupTriNone: 'All disabled',
+      groupBatchHint: 'Batch-edits local rules; globally disabled members follow the local result once enabled globally',
       globalOffSuffix: 'item(s) disabled globally at source',
       noGroups: 'No groups yet. Create and organise them on the main "Focused workspaces" panel under Groups.',
       ownershipInDiag: 'Ownership and link corrections apply globally →',
@@ -1576,10 +1608,12 @@ window.__ModuleLoader__.load({
       unit: { tools: 'tools', sections: 'sections', contexts: 'contexts', skills: 'skills', mcp: 'MCP' },
       empty: { summary: 'No model-visible tools or prompt text currently', section: 'No matching objects in this section', group: 'This group has no members yet' },
       search: { placeholder: 'Search plugins, skills, or descriptions…', clear: 'Clear search', noResults: 'No matching items' },
-      filter: { onlyDisabled: 'Only disabled or globally disabled', onlyDisabledDraft: 'Only disabled in draft' },
+      filter: { onlyDisabled: 'Only disabled or globally disabled' },
       switch: {
-        label: 'Toggle workspace visibility for ', enabled: 'Enabled in this workspace', disabled: 'Disabled in this workspace (click to enable)',
-        resumeAfterGlobal: 'resumes once enabled globally', ruleKeptGlobalOff: 'Not disabled here; resumes automatically once enabled globally',
+        label: 'Toggle local rule for ', enabled: 'Enabled by local rule', disabled: 'Disabled by local rule (click to enable)',
+        resumeAfterGlobal: 'not active now; resumes automatically once enabled globally',
+        ruleKeptGlobalOff: 'Enabled by local rule; source is disabled globally so not active now (auto-resumes once enabled globally)',
+        localDisabledGlobalOff: 'Disabled by local rule; source disabled globally (stays disabled locally once enabled globally)',
       },
       migration: {
         mergedBody: 'Bundled plugin skills now switch with their plugin. Stale per-skill rule and group references were cleaned up.',
@@ -1601,7 +1635,8 @@ window.__ModuleLoader__.load({
         boundDirs: 'Bound directories',
         keepCustom: 'Unbind (keep list as custom rule)',
         noneBound: 'No directories bound to this preset',
-        editHint: 'Name and switches share one local draft; click Save preset to apply once to bound directories.',
+        editHint: 'Name, item switches and group switches share one local draft; click Save preset to apply once to bound directories.',
+        groupDraftHint: 'Edits draft only and applies after saving the preset; globally disabled members follow local state once re-enabled',
         dirty: 'Unsaved changes',
         saveDraft: 'Save preset',
         discard: 'Discard changes',
@@ -1632,7 +1667,7 @@ window.__ModuleLoader__.load({
     
       groupsPage: {
         title: 'Groups',
-        subtitle: 'Organise group membership and order here; enable/disable switches live in each workspace\'s Focus rules dialog.',
+        subtitle: 'Organise group membership and order here; enable/disable switches live in the Focus rules dialog (live) and preset editor (on save).',
         create: 'New group',
         createTitle: 'New group',
         renameTitle: 'Rename group',
@@ -1695,6 +1730,16 @@ window.__ModuleLoader__.load({
         missingRefs: 'Objects referenced by rules but currently missing (kept in config, never block others)',
         inventoryWarn: 'Inventory warnings',
         techTitle: 'Technical details & activity log',
+        perfTitle: 'Collection & runtime timings',
+        perfBuild: 'Last full inventory build',
+        perfSkillReads: 'Skill catalog reads (per-build count / total time)',
+        perfScopeCounts: 'Scopes covered per build (presets / folders)',
+        perfSurface: 'Prompt surface assemblies (total time)',
+        perfStaticScan: 'Attribution pre-pass & source fallback time',
+        perfReconcile: 'Runtime reconciliations (count / last duration)',
+        perfAgentCreated: 'Slowest single agent/created hook',
+        perfCacheHits: 'Inventory cache hits',
+        perfHint: 'Inventory skill reads bypass the session catalog cache and do not register directory watchers, so they never evict the skill cache used by slash menus and model calls.',
         linksTitle: 'MCP & skill link correction',
         linksHint: 'Correct which bundle an MCP server or skill follows. Bundled plugin skills switch with their package (you may relink them to a different bundle); only standalone skills can be marked unlinked and managed separately.',
         linkToBundle: 'Link to bundle',
@@ -2002,14 +2047,21 @@ window.__ModuleLoader__.load({
       return match ? { kind: match[1], name: match[2] } : null;
     }
     
+    const normalisedDirCache = new Map();
+    
     /** Canonical directory key: forward slashes, collapsed, no trailing slash, lowercase. */
     function normaliseDir(input) {
       const raw = typeof input === 'string' ? input.trim() : '';
       if (!raw) return '';
+      const hit = normalisedDirCache.get(raw);
+      if (hit !== undefined) return hit;
       let value = raw.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
       if (value.length > 1) value = value.replace(/\/+$/, '');
       if (/^[a-z]:$/i.test(value)) value = value + '/';
-      return value.toLowerCase();
+      value = value.toLowerCase();
+      if (normalisedDirCache.size >= 1024) normalisedDirCache.clear();
+      normalisedDirCache.set(raw, value);
+      return value;
     }
     
     function isAncestorDir(ancestor, target) {
@@ -2143,36 +2195,55 @@ window.__ModuleLoader__.load({
       return out;
     }
     
+    const policyCacheByStore = new WeakMap();
+    
     function resolveDirPolicy(store, cwd) {
       const targetKey = normaliseDir(cwd);
+      let byTarget = store && typeof store === 'object' ? policyCacheByStore.get(store) : null;
+      const cached = byTarget?.get(targetKey);
+      if (cached) return cached;
+    
       const rules = store?.rules ?? {};
       const key = pickDir(targetKey, Object.keys(rules));
+      let result;
       if (!key) {
-        return { targetKey, key: '', kind: 'custom', source: 'none', presetId: null, presetName: '', disabledIds: [] };
+        result = { targetKey, key: '', kind: 'custom', source: 'none', presetId: null, presetName: '', disabledIds: [] };
+      } else {
+        const entry = rules[key];
+        const own = key === targetKey;
+        if (entry?.kind === 'preset') {
+          const preset = (store.presets ?? []).find((p) => p.id === entry.presetId);
+          result = {
+            targetKey,
+            key,
+            kind: 'preset',
+            source: own ? 'preset' : 'preset-inherited',
+            presetId: entry.presetId,
+            presetName: preset?.name ?? '',
+            disabledIds: preset ? [...preset.disabledIds] : [],
+          };
+        } else {
+          result = {
+            targetKey,
+            key,
+            kind: 'custom',
+            source: own ? 'custom' : 'custom-inherited',
+            presetId: null,
+            presetName: '',
+            disabledIds: Array.isArray(entry?.disabledIds) ? [...entry.disabledIds] : [],
+          };
+        }
       }
-      const entry = rules[key];
-      const own = key === targetKey;
-      if (entry?.kind === 'preset') {
-        const preset = (store.presets ?? []).find((p) => p.id === entry.presetId);
-        return {
-          targetKey,
-          key,
-          kind: 'preset',
-          source: own ? 'preset' : 'preset-inherited',
-          presetId: entry.presetId,
-          presetName: preset?.name ?? '',
-          disabledIds: preset ? [...preset.disabledIds] : [],
-        };
+      result.disabledIds = Object.freeze(result.disabledIds);
+      Object.freeze(result);
+      if (store && typeof store === 'object') {
+        if (!byTarget) {
+          byTarget = new Map();
+          policyCacheByStore.set(store, byTarget);
+        }
+        byTarget.set(targetKey, result);
       }
-      return {
-        targetKey,
-        key,
-        kind: 'custom',
-        source: own ? 'custom' : 'custom-inherited',
-        presetId: null,
-        presetName: '',
-        disabledIds: Array.isArray(entry?.disabledIds) ? [...entry.disabledIds] : [],
-      };
+      return result;
     }
     
     /**
@@ -2309,10 +2380,14 @@ window.__ModuleLoader__.load({
      */
     function mutateRuleDisabled(store, dir, mutate) {
       const key = requireDir(dir);
-      const current = new Set(resolveDirPolicy(store, key).disabledIds);
+      const before = uniqueSorted(resolveDirPolicy(store, key).disabledIds, isStorableTopId);
+      const current = new Set(before);
       mutate(current);
+      const nextIds = uniqueSorted([...current], isStorableTopId);
+      // Effective local list unchanged: keep the store reference so no write, revision bump or preset detach happens.
+      if (nextIds.length === before.length && nextIds.every((id, i) => id === before[i])) return store;
       const draft = cloneStore(store);
-      draft.rules[key] = { kind: 'custom', disabledIds: uniqueSorted([...current], isStorableTopId) };
+      draft.rules[key] = { kind: 'custom', disabledIds: nextIds };
       return commit(draft);
     }
     
@@ -2660,24 +2735,25 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'fw-item-detail' }, blocks.length ? blocks : h('div', { className: 'fw-muted' }, t('empty.summary')));
     }
     
-    function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = '', lockGlobalOff = true }) {
+    function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = '' }) {
       const [manualExpanded, setManualExpanded] = React.useState(null);
       const q = query.trim().toLowerCase();
       const skillHit = Boolean(q) && (obj.skillItems ?? []).some((it) =>
         it.name.toLowerCase().includes(q) || String(it.description ?? '').toLowerCase().includes(q));
       const expanded = manualExpanded === null ? skillHit : manualExpanded;
-      // Live mode mirrors effective state; draft mode edits the draft disabledIds list directly so global-off items can be removed.
-      const switchChecked = lockGlobalOff ? (obj.globalEnabled !== false && !disabledHere) : !disabledHere;
+      // Switch always mirrors the stored local rule value; global source-off only adds a status badge and hint.
+      const switchChecked = !disabledHere;
       const approxTokens = obj.chars > 0 ? Math.round(obj.chars / 4) : 0;
-      const globalOffHint = lockGlobalOff && obj.globalEnabled === false
-        ? (!disabledHere ? t('switch.ruleKeptGlobalOff') : (obj.globalNote || t('badge.sourceOff')))
+      const globalOff = obj.globalEnabled === false;
+      const globalOffHint = globalOff
+        ? (!disabledHere ? t('switch.ruleKeptGlobalOff') : t('switch.localDisabledGlobalOff'))
         : '';
     
       return h('div', { className: `fw-item${switchChecked ? '' : ' fw-item-off'}`, 'data-object-id': obj.id },
         h('div', { className: 'fw-item-main' },
           h(Switch, {
             checked: switchChecked,
-            disabled: lockGlobalOff && obj.globalEnabled === false,
+            disabled: Boolean(obj.missing),
             label: `${t('switch.label')}${obj.title}`,
             title: globalOffHint || (switchChecked ? t('switch.enabled') : t('switch.disabled')),
             onChange: (next) => onToggle(obj.id, next),
@@ -2687,13 +2763,13 @@ window.__ModuleLoader__.load({
               obj.title,
               obj.kind !== 'bundle' ? h(Badge, { tone: 'muted', style: { marginLeft: 6 } }, t(`kind.${obj.kind}`)) : null,
               groupTag ? h(Badge, { tone: 'muted', title: groupTag }, groupTag) : null,
-              obj.globalEnabled === false ? h(Badge, { tone: 'warn', title: globalOffHint || obj.globalNote }, t('badge.sourceOff')) : null,
+              globalOff ? h(Badge, { tone: 'warn', title: globalOffHint || obj.globalNote }, t('badge.sourceOff')) : null,
               obj.missing ? h(Badge, { tone: 'warn' }, t('badge.missing')) : null,
             ),
             h('div', { className: 'fw-item-sub' },
               countSummary(obj, t),
               approxTokens ? ` · ≈ ${approxTokens} tokens` : '',
-              lockGlobalOff && obj.globalEnabled === false && !disabledHere ? ` · ${t('switch.resumeAfterGlobal')}` : '',
+              globalOff && !disabledHere ? ` · ${t('switch.resumeAfterGlobal')}` : '',
             ),
           ),
           h('div', { className: 'fw-item-right' },
@@ -2708,15 +2784,15 @@ window.__ModuleLoader__.load({
     }
     
     /**
-     * Shared switch tree/list used by WorkspaceModal (live switches, group batch) and PresetEditor (draft switches).
+     * Shared switch tree/list used by WorkspaceModal (live rule edits) and PresetEditor (draft edits).
+     * Both bind switches to local rule values; global-off sources never rewrite the switch.
      * In group view, group headers separate expand/collapse (left button) from tri-state switch (right Switch).
      * The ungrouped section never has a bulk switch.
      */
     function ObjectSwitches({
-      data, disabledIds, onToggleObject, onGroupBatch, showGroupSwitch = false,
-      initialView = 'group', filterLabelKey = 'filter.onlyDisabled', t, mode = 'live',
+      data, disabledIds, onToggleObject, onGroupBatch, showGroupSwitch = false, groupSwitchTitle = '',
+      initialView = 'group', filterLabelKey = 'filter.onlyDisabled', t,
     }) {
-      const lockGlobalOff = mode !== 'draft';
       const [query, setQuery] = React.useState('');
       const [onlyOff, setOnlyOff] = React.useState(false);
       const [viewMode, setViewMode] = React.useState(initialView);
@@ -2730,7 +2806,7 @@ window.__ModuleLoader__.load({
       for (const g of groups) for (const id of g.memberIds ?? []) if (!memberGroup.has(id)) memberGroup.set(id, g);
     
       const matches = (obj) => {
-        if (onlyOff && !disabled.has(obj.id) && !(lockGlobalOff && obj.globalEnabled === false)) return false;
+        if (onlyOff && !disabled.has(obj.id) && obj.globalEnabled !== false) return false;
         const q = query.trim().toLowerCase();
         if (!q) return true;
         return [
@@ -2746,7 +2822,6 @@ window.__ModuleLoader__.load({
         onToggle: onToggleObject,
         groupTag: showGroupTag ? (memberGroup.get(obj.id)?.name ?? null) : null,
         query,
-        lockGlobalOff,
         t,
       }));
     
@@ -2758,11 +2833,8 @@ window.__ModuleLoader__.load({
         const open = isFiltering ? true : isOpen(key, openFallback);
         const filteredMembers = members.filter(matches);
         if (isFiltering && filteredMembers.length === 0) return null;
-        const switchable = lockGlobalOff ? members.filter((m) => m.globalEnabled !== false) : members;
-        const enabledInSwitchable = switchable.filter((m) => !disabled.has(m.id)).length;
-        const enabledCount = members.filter((m) => !disabled.has(m.id) && (lockGlobalOff ? m.globalEnabled !== false : true)).length;
-        // Tri-state tracks only switchable members so a globally-disabled member never traps the group in partial (enable-only) state.
-        const tri = switchable.length === 0 ? 'off' : (enabledInSwitchable === switchable.length ? 'on' : enabledInSwitchable === 0 ? 'off' : 'partial');
+        const enabledCount = members.filter((m) => !disabled.has(m.id)).length;
+        const tri = members.length === 0 ? 'off' : (enabledCount === members.length ? 'on' : enabledCount === 0 ? 'off' : 'partial');
         const triLabel = tri === 'on' ? t('groupTriAll') : tri === 'partial' ? t('groupTriPartial') : t('groupTriNone');
         const nextEnable = tri !== 'on';
         const groupOffCount = members.filter((m) => m.globalEnabled === false).length;
@@ -2779,21 +2851,18 @@ window.__ModuleLoader__.load({
               showGroupSwitch && bulk ? h('span', { className: `fw-dot fw-dot-${tri}`, 'aria-hidden': 'true' }) : null,
               h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } }, title),
               h('span', { className: 'fw-muted', style: { fontSize: 12, fontWeight: 400 } },
-                bulk && showGroupSwitch
-                  ? (members.length ? `${triLabel} · ${enabledCount}/${members.length}` : `${members.length} ${t('itemsUnit')}`)
+                bulk && showGroupSwitch && members.length
+                  ? `${triLabel} · ${enabledCount}/${members.length}`
                   : `${members.length} ${t('itemsUnit')}`),
               groupOffCount ? h('span', { className: 'fw-muted', style: { fontSize: 11, fontWeight: 400 } }, `· ${groupOffCount} ${t('globalOffSuffix')}`) : null,
             ),
             bulk && showGroupSwitch && onGroupBatch ? h(Switch, {
               checked: tri === 'on',
               indeterminate: tri === 'partial',
-              disabled: switchable.length === 0,
+              disabled: members.length === 0,
               label: `${title} ${nextEnable ? t('groupEnable') : t('groupDisable')}`,
-              title: nextEnable ? t('groupEnable') : t('groupDisable'),
-              onChange: (next) => onGroupBatch(
-                (next ? members : switchable).map((m) => m.id),
-                next,
-              ),
+              title: `${nextEnable ? t('groupEnable') : t('groupDisable')}${groupSwitchTitle ? ` · ${groupSwitchTitle}` : ''}`,
+              onChange: (next) => onGroupBatch(members.map((m) => m.id), next),
             }) : null,
           ),
           open ? h('div', { className: 'fw-group-body' },
@@ -3576,6 +3645,30 @@ window.__ModuleLoader__.load({
       );
     }
     
+    function PerfCard({ perf, t }) {
+      const rt = perf.runtime ?? {};
+      const rows = [
+        [t('diag.perfBuild'), perf.lastBuildMs ? `${perf.lastBuildMs} ms` : '—'],
+        [t('diag.perfSkillReads'), `${perf.lastSkillReads ?? 0} / ${perf.lastSkillMs ?? 0} ms`],
+        [t('diag.perfScopeCounts'), `${perf.lastPresetCount ?? 0} / ${perf.lastCwdCount ?? 0}`],
+        [t('diag.perfSurface'), `${perf.lastSurfaceMs ?? 0} ms`],
+        [t('diag.perfStaticScan'), `${perf.lastStaticScanMs ?? 0} ms`],
+        [t('diag.perfReconcile'), `${rt.reconcileCount ?? 0} / ${rt.lastReconcileMs ?? 0} ms`],
+        [t('diag.perfAgentCreated'), rt.maxAgentCreatedMs !== undefined ? `${rt.maxAgentCreatedMs} ms` : '—'],
+        [t('diag.perfCacheHits'), String(perf.cacheHits ?? 0)],
+      ];
+      return h('div', { className: 'fw-card' },
+        h('div', { className: 'fw-card-head' }, t('diag.perfTitle')),
+        h('div', { className: 'fw-card-body' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 } },
+            rows.map(([label, value]) => h('div', { key: label, className: 'fw-row-inline', style: { justifyContent: 'space-between' } },
+              h('span', { className: 'fw-muted' }, label), h('span', { className: 'fw-mono' }, value))),
+          ),
+          h('div', { className: 'fw-muted', style: { fontSize: 11, marginTop: 8 } }, t('diag.perfHint')),
+        ),
+      );
+    }
+    
     function TechDetails({ data, controller, t }) {
       const sessions = data.diagnostics?.sessions ?? [];
       const missingIds = new Set();
@@ -3612,6 +3705,7 @@ window.__ModuleLoader__.load({
           ),
         ),
         missingIds.size ? h('div', { className: 'fw-banner fw-banner-warn' }, `${t('diag.missingRefs')}：${[...missingIds].join(', ')}`) : null,
+        data.diagnostics?.performance ? h(PerfCard, { perf: data.diagnostics.performance, t }) : null,
         warnings.length ? h('div', { className: 'fw-card' },
           h('div', { className: 'fw-card-head' }, t('diag.inventoryWarn')),
           h('div', { className: 'fw-card-body' }, warnings.map((w, i) => h('div', { key: i, className: 'fw-warn-text', style: { fontSize: 12 } }, w))),

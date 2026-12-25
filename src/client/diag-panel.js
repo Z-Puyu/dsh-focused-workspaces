@@ -304,6 +304,30 @@ function LinksCard({ data, controller, t }) {
   );
 }
 
+function PerfCard({ perf, t }) {
+  const rt = perf.runtime ?? {};
+  const rows = [
+    [t('diag.perfBuild'), perf.lastBuildMs ? `${perf.lastBuildMs} ms` : '—'],
+    [t('diag.perfSkillReads'), `${perf.lastSkillReads ?? 0} / ${perf.lastSkillMs ?? 0} ms`],
+    [t('diag.perfScopeCounts'), `${perf.lastPresetCount ?? 0} / ${perf.lastCwdCount ?? 0}`],
+    [t('diag.perfSurface'), `${perf.lastSurfaceMs ?? 0} ms`],
+    [t('diag.perfStaticScan'), `${perf.lastStaticScanMs ?? 0} ms`],
+    [t('diag.perfReconcile'), `${rt.reconcileCount ?? 0} / ${rt.lastReconcileMs ?? 0} ms`],
+    [t('diag.perfAgentCreated'), rt.maxAgentCreatedMs !== undefined ? `${rt.maxAgentCreatedMs} ms` : '—'],
+    [t('diag.perfCacheHits'), String(perf.cacheHits ?? 0)],
+  ];
+  return h('div', { className: 'fw-card' },
+    h('div', { className: 'fw-card-head' }, t('diag.perfTitle')),
+    h('div', { className: 'fw-card-body' },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 } },
+        rows.map(([label, value]) => h('div', { key: label, className: 'fw-row-inline', style: { justifyContent: 'space-between' } },
+          h('span', { className: 'fw-muted' }, label), h('span', { className: 'fw-mono' }, value))),
+      ),
+      h('div', { className: 'fw-muted', style: { fontSize: 11, marginTop: 8 } }, t('diag.perfHint')),
+    ),
+  );
+}
+
 function TechDetails({ data, controller, t }) {
   const sessions = data.diagnostics?.sessions ?? [];
   const missingIds = new Set();
@@ -340,6 +364,7 @@ function TechDetails({ data, controller, t }) {
       ),
     ),
     missingIds.size ? h('div', { className: 'fw-banner fw-banner-warn' }, `${t('diag.missingRefs')}：${[...missingIds].join(', ')}`) : null,
+    data.diagnostics?.performance ? h(PerfCard, { perf: data.diagnostics.performance, t }) : null,
     warnings.length ? h('div', { className: 'fw-card' },
       h('div', { className: 'fw-card-head' }, t('diag.inventoryWarn')),
       h('div', { className: 'fw-card-body' }, warnings.map((w, i) => h('div', { key: i, className: 'fw-warn-text', style: { fontSize: 12 } }, w))),

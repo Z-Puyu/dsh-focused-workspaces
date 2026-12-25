@@ -163,6 +163,15 @@ function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAs
     onDraftChange({ disabledIds: [...next] });
   };
 
+  const toggleGroupDraft = (memberIds, enabled) => {
+    const next = new Set(draftIds);
+    for (const id of memberIds ?? []) {
+      if (enabled) next.delete(id);
+      else next.add(id);
+    }
+    onDraftChange({ disabledIds: [...next] });
+  };
+
   const cleanName = draft.name.trim();
   const otherPresets = data.presets.filter((p) => p.id !== preset.id);
   const predictedName = cleanName ? uniquePresetName(otherPresets, cleanName) : '';
@@ -233,8 +242,15 @@ function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAs
     h('div', { className: 'fw-card' },
       h('div', { className: 'fw-card-body' },
         h(ObjectSwitches, {
-          data, disabledIds: draftIds, onToggleObject: toggleDraft, t,
-          showGroupSwitch: false, initialView: 'group', filterLabelKey: 'filter.onlyDisabledDraft', mode: 'draft',
+          data,
+          disabledIds: draftIds,
+          onToggleObject: toggleDraft,
+          onGroupBatch: toggleGroupDraft,
+          t,
+          showGroupSwitch: true,
+          groupSwitchTitle: t('presets.groupDraftHint'),
+          initialView: 'group',
+          filterLabelKey: 'filter.onlyDisabled',
         }),
       ),
     ),

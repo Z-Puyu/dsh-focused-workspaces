@@ -142,6 +142,7 @@ function ModalContent({ request, controller, t, selectPanel }) {
         onToggleObject,
         onGroupBatch,
         showGroupSwitch: true,
+        groupSwitchTitle: t('groupBatchHint'),
         initialView: 'group',
         filterLabelKey: 'filter.onlyDisabled',
         t,

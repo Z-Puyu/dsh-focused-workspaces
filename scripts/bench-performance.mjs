@@ -190,7 +190,9 @@ async function runScenario({ libDir, label }) {
   };
 
   // 2) Runtime event burst: 6 plugin-manager/changed within 125ms.
+  coldScans = 0;
   await runtime.start();
+  const runtimeStartSkillScans = coldScans;
   listBundlesCalls = 0;
   maxConcurrentBuilds = 0;
   for (let i = 0; i < 6; i += 1) {
@@ -206,6 +208,7 @@ async function runScenario({ libDir, label }) {
   return {
     label,
     singleBuild,
+    runtimeStart: { skillScans: runtimeStartSkillScans },
     eventBurst6: { fullBuildsTriggered: listBundlesCalls, maxConcurrentBuilds },
   };
 }

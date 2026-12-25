@@ -141,5 +141,6 @@ test('collector enumerates preset scopes even when no agent is alive', async () 
   assert.ok(acquired.includes('cordis') && acquired.includes('standard'));
   assert.deepEqual(disposed.sort(), acquired.sort(), 'every acquired preset lease is disposed');
   assert.ok(calls.some((o) => o.scope === 'key-cordis'), 'user-level preset scope is read');
-  assert.ok(calls.some((o) => o.scope === 'key-cordis' && o.cwd === 'D:\\W'), 'preset scope is also read per registered workspace');
+  assert.ok(calls.some((o) => !o.scope && o.cwd === 'D:\\W'), 'project skills are read once per workspace from the global scope');
+  assert.ok(!calls.some((o) => o.scope === 'key-cordis' && o.cwd), 'preset scope is not crossed with every registered workspace');
 });

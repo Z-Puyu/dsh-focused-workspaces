@@ -1,0 +1,163 @@
+/**
+ * Zero-dependency bundler for our constrained ES module subset.
+ *
+ * Produces a single browser artifact `client.js` registered via
+ * `window.__ModuleLoader__.load({ id: '<pkg>', factory(require) })` that inlines
+ * shared pure logic (`lib/policy.mjs`) so Host and Client never maintain separate
+ * copies. Uses no JSX and no npm build packages.
+ */
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, resolve, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const ENTRY = 'src/client/index.js';
+const OUT_FILE = resolve(ROOT, 'client.js');
+
+function toPosix(p) {
+  return p.replace(/\\/g, '/');
+}
+
+function resolveImport(fromId, spec) {
+  if (!spec.startsWith('.')) return spec; // external module id like 'react' or 'react-dom'
+  const base = resolve(ROOT, dirname(fromId), spec);
+  const candidates = [base, `${base}.js`, `${base}.mjs`, resolve(base, 'index.js'), resolve(base, 'index.mjs')];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return toPosix(relative(ROOT, candidate));
+  }
+  throw new Error(`Cannot resolve import "${spec}" from ${fromId}`);
+}
+
+function transformModule(id, source) {
+  const lines = source.split(/\r?\n/);
+  const out = [];
+  const exportsList = [];
+  let hasDefault = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed.startsWith('import ') && !trimmed.startsWith('export ')) {
+      out.push(line);
+      continue;
+    }
+
+    // import { a, b as c } from '<spec>';
+    let m = /^import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"];?$/.exec(trimmed);
+    if (m) {
+      const bindings = m[1].split(',').map((part) => part.trim()).filter(Boolean).map((part) => {
+        const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
+        return asMatch ? `${asMatch[1]}: ${asMatch[2]}` : part;
+      }).join(', ');
+      out.push(`const { ${bindings} } = require(${JSON.stringify(resolveImport(id, m[2]))});`);
+      continue;
+    }
+
+    // import * as ns from '<spec>';
+    m = /^import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*['"]([^'"]+)['"];?$/.exec(trimmed);
+    if (m) {
+      out.push(`const ${m[1]} = require(${JSON.stringify(resolveImport(id, m[2]))});`);
+      continue;
+    }
+
+    // import React from '<spec>';
+    m = /^import\s+([A-Za-z_$][\w$]*)\s+from\s*['"]([^'"]+)['"];?$/.exec(trimmed);
+    if (m) {
+      out.push(`const ${m[1]} = require(${JSON.stringify(resolveImport(id, m[2]))});`);
+      continue;
+    }
+
+    // export default ...
+    m = /^export\s+default\s+(.+)$/.exec(trimmed);
+    if (m) {
+      out.push(`exports.default = ${m[1]}`);
+      hasDefault = true;
+      continue;
+    }
+
+    // export async function name( / export function name(
+    m = /^export\s+(async\s+function|function)\s+([A-Za-z_$][\w$]*)\s*\(/.exec(trimmed);
+    if (m) {
+      exportsList.push(m[2]);
+      out.push(line.replace(/\bexport\s+/, ''));
+      continue;
+    }
+
+    // export const NAME = ... / export let NAME = ... (single identifier only)
+    m = /^export\s+(const|let)\s+([A-Za-z_$][\w$]*)\s*=/.exec(trimmed);
+    if (m) {
+      exportsList.push(m[2]);
+      out.push(line.replace(/\bexport\s+/, ''));
+      continue;
+    }
+
+    throw new Error(`Unsupported import/export syntax in ${id} line ${i + 1}: ${trimmed.slice(0, 120)}`);
+  }
+
+  const body = out.join('\n');
+  for (const [idx, raw] of body.split('\n').entries()) {
+    const t = raw.trim();
+    if (t.startsWith('import ') || t.startsWith('export ')) {
+      throw new Error(`Untransformed module syntax in ${id} near output line ${idx + 1}: ${t.slice(0, 120)}`);
+    }
+  }
+
+  const assigns = [];
+  if (exportsList.length) assigns.push(`Object.assign(exports, { ${exportsList.join(', ')} });`);
+  if (hasDefault) assigns.push('Object.assign(exports, { default: exports.default });');
+
+  return `__modules[${JSON.stringify(id)}] = function(exports, require) {\n${body}\n${assigns.join('\n')}\n};`;
+}
+
+function collectModules(entryId) {
+  const queue = [entryId];
+  const visited = new Map();
+  while (queue.length) {
+    const id = queue.shift();
+    if (visited.has(id)) continue;
+    const filePath = resolve(ROOT, id);
+    const source = readFileSync(filePath, 'utf8');
+    const code = transformModule(id, source);
+    visited.set(id, { id, code });
+    // Re-scan resolved imports in original source for traversal.
+    for (const line of source.split(/\r?\n/)) {
+      const m = /^import\s+(?:\{[^}]*\}|\*\s+as\s+\w+|[A-Za-z_$][\w$]*)\s+from\s*['"]([^'"]+)['"];?\s*$/.exec(line.trim());
+      if (m && m[1].startsWith('.')) queue.push(resolveImport(id, m[1]));
+    }
+  }
+  return [...visited.values()];
+}
+
+export function buildClient() {
+  const modules = collectModules(ENTRY);
+  const parts = [
+    '/* Auto-generated by scripts/build-client.mjs. Do not edit this file directly. */',
+    'window.__ModuleLoader__.load({',
+    '  id: "dsh-focused-workspaces",',
+    '  factory(require) {',
+    '    const __modules = {};',
+    '    const __cache = {};',
+    '    function __load(id) {',
+    '      if (__cache[id]) return __cache[id].exports;',
+    '      const mod = { exports: {} };',
+    '      __cache[id] = mod;',
+    '      __modules[id](mod.exports, __requireAny);',
+    '      return mod.exports;',
+    '    }',
+    '    function __requireAny(id) { return id in __modules ? __load(id) : require(id); }',
+    ...modules.map((m) => `    ${m.code.split('\n').join('\n    ')}`),
+    '    return __load("src/client/index.js").default;',
+    '  }',
+    '});',
+    '',
+  ];
+  writeFileSync(OUT_FILE, parts.join('\n'), 'utf8');
+  return { count: modules.length, bytes: Buffer.byteLength(parts.join('\n')) };
+}
+
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) {
+  const info = buildClient();
+  console.log(`Built client.js: ${info.count} modules, ${info.bytes} bytes`);
+}

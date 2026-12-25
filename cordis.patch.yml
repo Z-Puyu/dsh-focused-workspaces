@@ -1,0 +1,5 @@
+# Focused Workspaces bundle patch. The row name must be the package name.
+- insert:
+    - id: focused-workspaces
+      name: 'dsh-focused-workspaces'
+      config: {}

@@ -1,0 +1,7 @@
+node_modules/
+.tmp-tests/
+.dsh/
+.obsidian/
+*.log
+*.tmp
+.ptc-repl-*.js

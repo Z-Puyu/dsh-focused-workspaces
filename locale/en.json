@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Focused workspaces",
+    "description": "Control which plugin, MCP server and skill context reaches the model per workspace, with linked presets and custom scenario groups."
+  }
+}

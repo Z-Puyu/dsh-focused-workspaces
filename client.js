@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     function __requireAny(id) { return id in __modules ? __load(id) : require(id); }
     __modules["src/client/index.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Styles } = require("src/client/common.js");
+    const { h, Styles, ToastHost } = require("src/client/common.js");
     const { createController, PANEL_ID } = require("src/client/controller.js");
     const { WorkspaceModal } = require("src/client/modal.js");
     const { MainPanel } = require("src/client/main-panel.js");
@@ -65,6 +65,7 @@ window.__ModuleLoader__.load({
         }, function FocusOverlayEntry(props) {
           return h(React.Fragment, null,
             h(Styles),
+            h(ToastHost, { controller: props.controller, t: props.t }),
             h(WorkspaceModal, { store: props.dialogStore, controller: props.controller, t: props.t, selectPanel: () => selectFocusedPanel(ctx) }),
           );
         }));
@@ -120,41 +121,47 @@ window.__ModuleLoader__.load({
       return h('style', { 'data-owner': 'dsh-focused-workspaces' }, CSS);
     }
     
-    function Switch({ checked, onChange, label, disabled = false, title }) {
+    function Switch({ checked, onChange, label, disabled = false, title, indeterminate = false }) {
       return h('button', {
         type: 'button',
         role: 'switch',
-        'aria-checked': checked ? 'true' : 'false',
+        'aria-checked': indeterminate ? 'mixed' : (checked ? 'true' : 'false'),
+        'data-mixed': indeterminate ? 'true' : undefined,
         'aria-label': label,
         title,
         disabled,
         className: 'fw-switch',
-        onClick: () => onChange(!checked),
+        onClick: (e) => { e.stopPropagation(); onChange(indeterminate ? true : !checked); },
       }, h('span', { className: 'fw-thumb' }));
     }
     
     const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]';
+    const modalStack = [];
     
-    /** Modal dialog shell: Escape and Tab ownership, initial and return focus. */
-    function Modal({ title, subtitle, closeLabel = 'Close', onClose, children, footer }) {
+    /** Modal dialog shell with stack-aware Escape/Tab handling (topmost dialog only). */
+    function Modal({ title, subtitle, closeLabel = 'Close', onClose, children, footer, width }) {
       const dialogRef = React.useRef(null);
+      const tokenRef = React.useRef({});
       const closeRef = React.useRef(onClose);
       closeRef.current = onClose;
     
       React.useLayoutEffect(() => {
+        const token = tokenRef.current;
+        modalStack.push(token);
         const el = dialogRef.current;
-        if (!el) return undefined;
-        const doc = el.ownerDocument;
+        const doc = el ? el.ownerDocument : (typeof document !== 'undefined' ? document : null);
+        if (!el || !doc) return undefined;
         const previous = doc.activeElement;
-        const initial = el.querySelector('[data-modal-autofocus]') || el.querySelector(FOCUSABLE) || el;
+        const initial = el.querySelector('[data-modal-autofocus]') || el;
         if (!el.contains(doc.activeElement)) initial.focus({ preventScroll: true });
     
         const onKeyDown = (event) => {
+          if (modalStack[modalStack.length - 1] !== token) return;
           if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
           if (event.isComposing || event.keyCode === 229) return;
-          if (doc.activeElement?.closest?.('[role="menu"]') && event.key === 'Escape') return;
           if (event.key === 'Escape' && !event.shiftKey && !event.repeat) {
             event.preventDefault();
+            event.stopPropagation();
             closeRef.current();
             return;
           }
@@ -170,14 +177,19 @@ window.__ModuleLoader__.load({
         };
         doc.addEventListener('keydown', onKeyDown);
         return () => {
+          const idx = modalStack.indexOf(token);
+          if (idx >= 0) modalStack.splice(idx, 1);
           doc.removeEventListener('keydown', onKeyDown);
-          if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+          if (previous && typeof previous.focus === 'function' && previous.isConnected !== false) previous.focus({ preventScroll: true });
         };
       }, []);
     
-      return createPortal(h('div', { className: 'fw-modal-root', role: 'presentation' },
+      return createPortal(h('div', { className: 'fw-modal-root', role: 'presentation', style: { zIndex: 1000 + modalStack.length * 20 } },
         h('div', { className: 'fw-modal-mask', 'aria-hidden': 'true', onClick: onClose }),
-        h('div', { ref: dialogRef, className: 'fw-modal-card fw-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabIndex: -1, 'data-shortcut-modal': 'other' },
+        h('div', {
+          ref: dialogRef, className: 'fw-modal-card fw-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title,
+          tabIndex: -1, 'data-shortcut-modal': 'other', style: width ? { width } : undefined,
+        },
           h('div', { className: 'fw-modal-head' },
             h('div', null,
               h('h2', { className: 'fw-title' }, title),
@@ -189,6 +201,61 @@ window.__ModuleLoader__.load({
           footer ? h('div', { className: 'fw-foot' }, footer) : null,
         ),
       ), document.body);
+    }
+    
+    /** Lightweight modal prompt for creating or renaming a preset/group before committing anything. */
+    function NamePromptModal({ title, label, initialName = '', placeholder = '', confirmLabel, cancelLabel, hint, existingNames, duplicateHint, children, onSubmit, onClose, t }) {
+      const [name, setName] = React.useState(initialName);
+      const trimmed = name.trim();
+      const submit = () => { if (trimmed) onSubmit(trimmed); };
+      let effectiveHint = hint;
+      if (trimmed && Array.isArray(existingNames)) {
+        const others = existingNames.map((n) => String(n).toLowerCase());
+        if (others.includes(trimmed.toLowerCase())) {
+          let n = 2;
+          while (others.includes(`${trimmed} ${n}`.toLowerCase())) n += 1;
+          effectiveHint = (duplicateHint || t('presets.duplicateHint')).replace('{name}', `${trimmed} ${n}`);
+        }
+      }
+    
+      return h(Modal, {
+        title, closeLabel: t('close'), onClose,
+        footer: h(React.Fragment, null,
+          h('span'),
+          h('div', { className: 'fw-row-inline' },
+            h('button', { type: 'button', className: 'fw-btn', onClick: onClose }, cancelLabel || t('cancel')),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-primary', disabled: !trimmed, onClick: submit }, confirmLabel || t('confirm')),
+          ),
+        ),
+      },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          h('label', { className: 'fw-form-label' }, label),
+          h('input', {
+            className: 'fw-input', 'data-modal-autofocus': 'true', style: { width: '100%' },
+            value: name, placeholder, 'aria-label': label,
+            onChange: (e) => setName(e.target.value),
+            onKeyDown: (e) => {
+              if (e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter') { e.preventDefault(); submit(); }
+            },
+          }),
+          effectiveHint && trimmed ? h('div', { className: 'fw-muted', style: { fontSize: 12 } }, effectiveHint) : null,
+        ),
+        children || null,
+      );
+    }
+    
+    function ConfirmDialog({ title, body, confirmLabel, cancelLabel, danger = false, onConfirm, onCancel, t }) {
+      return h(Modal, {
+        title, closeLabel: cancelLabel || t('cancel'), onClose: onCancel,
+        footer: h(React.Fragment, null,
+          h('span'),
+          h('div', { className: 'fw-row-inline' },
+            h('button', { type: 'button', className: 'fw-btn', 'data-modal-autofocus': 'true', onClick: onCancel }, cancelLabel || t('cancel')),
+            h('button', { type: 'button', className: `fw-btn ${danger ? 'fw-btn-danger-solid' : 'fw-btn-primary'}`, onClick: onConfirm }, confirmLabel || t('confirm')),
+          ),
+        ),
+      }, h('div', { style: { fontSize: 13, lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)' } }, body));
     }
     
     function Section({ title, count, defaultOpen = true, open, onToggle, right, children }) {
@@ -213,44 +280,313 @@ window.__ModuleLoader__.load({
       );
     }
     
-    /** Inline confirmation banner that takes focus on mount and closes on Escape. */
-    function ConfirmBanner({ title, body, confirmLabel, cancelLabel, onConfirm, onCancel }) {
-      const cancelRef = React.useRef(null);
-      React.useEffect(() => { cancelRef.current?.focus(); }, []);
-      React.useEffect(() => {
-        const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onCancel(); } };
-        document.addEventListener('keydown', onKey, true);
-        return () => document.removeEventListener('keydown', onKey, true);
-      }, [onCancel]);
+    function ChevronGlyph() {
+      return h('svg', { width: 12, height: 12, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', className: 'fw-select-chevron' },
+        h('path', { d: 'M3 4.5 6 7.5 9 4.5' }));
+    }
     
-      return h('div', { className: 'fw-banner fw-banner-warn', role: 'alertdialog', 'aria-label': title },
-        h('div', { style: { fontWeight: 600 } }, title),
-        body ? h('div', { style: { margin: '4px 0 10px' } }, body) : null,
-        h('div', { className: 'fw-row-inline' },
-          h('button', { ref: cancelRef, type: 'button', className: 'fw-btn fw-btn-sm', onClick: onCancel }, cancelLabel),
-          h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-primary', onClick: onConfirm }, confirmLabel),
+    function CheckGlyph({ on }) {
+      return h('span', { className: 'fw-select-check', 'aria-hidden': 'true' }, on ? '✓' : '');
+    }
+    
+    /**
+     * Custom rounded dropdown/listbox or action menu rendered in a portal.
+     * Replaces native <select> so popups follow theme tokens and never get clipped by cards.
+     */
+    function Dropdown({
+      value, options = [], onChange, placeholder = '', ariaLabel, mode = 'select',
+      triggerLabel, hideChevron = false, small = false, searchable = false, searchPlaceholder = '',
+      disabled = false, className = '', menuWidth,
+      iconButton = false,
+    }) {
+      const [open, setOpen] = React.useState(false);
+      const [query, setQuery] = React.useState('');
+      const [activeIdx, setActiveIdx] = React.useState(0);
+      const [pos, setPos] = React.useState(null);
+      const triggerRef = React.useRef(null);
+      const popRef = React.useRef(null);
+      const searchRef = React.useRef(null);
+      const latestRef = React.useRef({ selectable: [], activeIdx: 0, choose: null, computePos: null });
+    
+      const selected = options.find((o) => !o.separator && !o.labelHeader && o.value === value);
+      const label = triggerLabel !== undefined ? triggerLabel : (selected?.label ?? placeholder);
+      const q = query.trim().toLowerCase();
+      const filtered = q
+        ? options.filter((o) => o.separator || o.labelHeader ? false : `${o.label} ${o.hint ?? ''}`.toLowerCase().includes(q))
+        : options;
+      const selectable = filtered.filter((o) => !o.separator && !o.labelHeader && !o.disabled);
+    
+      const computePos = React.useCallback(() => {
+        const el = triggerRef.current;
+        if (!el || typeof el.getBoundingClientRect !== 'function') return;
+        const rect = el.getBoundingClientRect();
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+        const width = Math.min(Math.max(menuWidth || rect.width || 180, 170), 360, vw - 24);
+        const estHeight = Math.min(320, Math.max(140, selectable.length * 34 + (searchable ? 48 : 12)));
+        const below = vh - rect.bottom - 8;
+        const placeAbove = below < estHeight && rect.top - 8 > below;
+        const maxHeight = Math.max(120, Math.min(320, placeAbove ? rect.top - 12 : below - 8));
+        setPos({
+          left: Math.max(12, Math.min(rect.left, vw - width - 12)),
+          top: placeAbove ? Math.max(8, rect.top - maxHeight - 6) : rect.bottom + 4,
+          width,
+          maxHeight,
+        });
+      }, [menuWidth, options.length, searchable]);
+    
+      const closeMenu = React.useCallback((refocus = false) => {
+        setOpen(false);
+        if (refocus && triggerRef.current?.focus) triggerRef.current.focus({ preventScroll: true });
+      }, []);
+    
+      const choose = React.useCallback((opt) => {
+        if (!opt || opt.disabled || opt.separator || opt.labelHeader) return;
+        onChange(opt.value);
+        closeMenu(true);
+      }, [onChange, closeMenu]);
+      latestRef.current = { selectable, activeIdx, choose, computePos };
+    
+      React.useLayoutEffect(() => {
+        if (!open) return undefined;
+        latestRef.current.computePos?.();
+        if (searchable && searchRef.current?.focus) searchRef.current.focus();
+        else popRef.current?.focus?.({ preventScroll: true });
+    
+        const onDocPointerDown = (e) => {
+          if (popRef.current?.contains(e.target) || triggerRef.current?.contains(e.target)) return;
+          setOpen(false);
+        };
+        const onDocKeyDown = (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen(false);
+            if (triggerRef.current?.focus) triggerRef.current.focus({ preventScroll: true });
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            const { selectable: list } = latestRef.current;
+            if (!list.length) return;
+            setActiveIdx((i) => (e.key === 'ArrowDown' ? (i + 1) % list.length : (i - 1 + list.length) % list.length));
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            const { selectable: list, activeIdx: idx, choose: pick } = latestRef.current;
+            pick(list[Math.min(idx, list.length - 1)] ?? list[0]);
+          } else if (e.key === 'Tab') {
+            setOpen(false);
+          }
+        };
+        const onScrollOrResize = () => latestRef.current.computePos?.();
+        document.addEventListener('mousedown', onDocPointerDown, true);
+        document.addEventListener('keydown', onDocKeyDown, true);
+        window.addEventListener('resize', onScrollOrResize);
+        window.addEventListener('scroll', onScrollOrResize, true);
+        return () => {
+          document.removeEventListener('mousedown', onDocPointerDown, true);
+          document.removeEventListener('keydown', onDocKeyDown, true);
+          window.removeEventListener('resize', onScrollOrResize);
+          window.removeEventListener('scroll', onScrollOrResize, true);
+        };
+      }, [open, searchable]);
+    
+      const openMenu = () => {
+        if (disabled) return;
+        if (open) { closeMenu(true); return; }
+        setQuery('');
+        const idx = selectable.findIndex((o) => o.value === value);
+        setActiveIdx(idx >= 0 ? idx : 0);
+        setOpen(true);
+      };
+    
+      const showChevron = !hideChevron && triggerLabel === undefined;
+      const triggerClass = iconButton
+        ? `fw-icon-btn${className ? ` ${className}` : ''}`
+        : `fw-select-trigger${small ? ' fw-select-trigger-sm' : ''}${className ? ` ${className}` : ''}`;
+    
+      let lastGroup = null;
+      const popup = open && typeof document !== 'undefined' ? createPortal(
+        h('div', {
+          ref: popRef,
+          className: 'fw-dropdown-pop',
+          'data-fw-dropdown-pop': 'true',
+          role: mode === 'select' ? 'listbox' : 'menu',
+          'aria-label': ariaLabel || placeholder,
+          tabIndex: -1,
+          style: pos ? { position: 'fixed', left: pos.left, top: pos.top, width: pos.width, maxHeight: pos.maxHeight, zIndex: 2000 } : { position: 'fixed', visibility: 'hidden', zIndex: 2000 },
+          onKeyDown: (e) => { if (e.key === 'Escape') e.stopPropagation(); },
+        },
+          searchable ? h('div', { className: 'fw-dropdown-search' },
+            h('input', {
+              ref: searchRef, className: 'fw-input fw-select-trigger-sm', style: { width: '100%' },
+              value: query, placeholder: searchPlaceholder || placeholder, 'aria-label': searchPlaceholder || placeholder,
+              onChange: (e) => { setQuery(e.target.value); setActiveIdx(0); },
+            }),
+          ) : null,
+          h('div', { className: 'fw-dropdown-list' },
+            selectable.length === 0 && !filtered.some((o) => !o.separator && !o.labelHeader) ? h('div', { className: 'fw-muted', style: { padding: '10px 12px', fontSize: 12 } }, '—') : null,
+            filtered.map((item, itemIdx) => {
+              if (item.separator) return h('div', { key: `sep-${itemIdx}` , className: 'fw-dropdown-sep' });
+              if (item.labelHeader) return h('div', { key: `hdr-${itemIdx}-${item.label}` , className: 'fw-dropdown-group-label' }, item.label);
+              const groupHeader = item.group && item.group !== lastGroup ? h('div', { key: `grp-${item.group}` , className: 'fw-dropdown-group-label' }, item.group) : null;
+              lastGroup = item.group || lastGroup;
+              const flatIdx = selectable.indexOf(item);
+              const isActive = flatIdx === activeIdx;
+              const isSelected = mode === 'select' && item.value === value;
+              return h(React.Fragment, { key: `${String(item.value)}-${item.label}` },
+                groupHeader,
+                h('button', {
+                  type: 'button',
+                  role: mode === 'select' ? 'option' : 'menuitem',
+                  'aria-selected': mode === 'select' ? (isSelected ? 'true' : 'false') : undefined,
+                  disabled: item.disabled,
+                  className: `fw-dropdown-item${item.danger ? ' fw-dropdown-item-danger' : ''}${isActive ? ' fw-dropdown-item-active' : ''}${isSelected ? ' fw-dropdown-item-selected' : ''}`,
+                  onMouseEnter: () => { const idx = selectable.indexOf(item); if (idx >= 0) setActiveIdx(idx); },
+                  onClick: () => choose(item),
+                },
+                  mode === 'select' ? h(CheckGlyph, { on: isSelected }) : null,
+                  h('span', { className: 'fw-dropdown-item-text' },
+                    h('div', { className: 'fw-dropdown-item-label' }, item.label),
+                    item.hint ? h('div', { className: 'fw-dropdown-item-hint' }, item.hint) : null,
+                  ),
+                ),
+              );
+            }),
+          ),
         ),
+        document.body,
+      ) : null;
+    
+      return h(React.Fragment, null,
+        h('button', {
+          ref: triggerRef,
+          type: 'button',
+          className: triggerClass,
+          disabled,
+          'aria-label': ariaLabel || (typeof label === 'string' ? label : placeholder),
+          'aria-haspopup': mode === 'select' ? 'listbox' : 'menu',
+          'aria-expanded': open ? 'true' : 'false',
+          onClick: openMenu,
+        },
+          h('span', { className: 'fw-select-trigger-label' }, label),
+          showChevron ? h(ChevronGlyph) : null,
+        ),
+        popup,
       );
     }
     
-    function Badge({ children, tone = '', title }) {
-      return h('span', { className: `fw-badge${tone ? ` fw-badge-${tone}` : ''}`, title }, children);
+    function Badge({ children, tone = '', title, style }) {
+      return h('span', { className: `fw-badge${tone ? ` fw-badge-${tone}` : ''}`, title, style }, children);
     }
     
-    function LoadingBlock({ text = 'Loading…', error, onRetry, retryLabel = 'Retry' }) {
+    function SearchBar({ value, onChange, placeholder, matchCount, totalCount, t, extra, variant = 'float' }) {
+      return h('div', { className: `fw-search-bar fw-search-bar-${variant}` },
+        h('div', { className: 'fw-search-box' },
+          h('svg', { className: 'fw-search-icon', width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', 'aria-hidden': 'true' },
+            h('circle', { cx: 7, cy: 7, r: 4.5 }),
+            h('path', { d: 'm10.5 10.5 3.5 3.5' }),
+          ),
+          h('input', {
+            className: 'fw-search-input',
+            type: 'text',
+            value,
+            placeholder,
+            'aria-label': placeholder,
+            onChange: (e) => onChange(e.target.value),
+          }),
+          value ? h('button', {
+            type: 'button', className: 'fw-search-clear', onClick: () => onChange(''),
+            'aria-label': t('search.clear'), title: t('search.clear'),
+          }, '×') : null,
+        ),
+        matchCount !== undefined ? h('span', { className: 'fw-muted fw-search-count' }, `${matchCount} / ${totalCount}`) : null,
+        extra || null,
+      );
+    }
+    
+    function SkillItemsList({ items = [], query = '', t }) {
+      const q = query.trim().toLowerCase();
+      const filtered = q
+        ? items.filter((it) => it.name.toLowerCase().includes(q) || String(it.description ?? '').toLowerCase().includes(q))
+        : items;
+      const shownList = filtered.length ? filtered : items;
+      const shown = shownList.slice(0, 40);
+      return h('div', { className: 'fw-skill-list' },
+        shown.map((it) => h('div', { key: it.name, className: 'fw-skill-item' },
+          h('div', { className: 'fw-row-inline', style: { justifyContent: 'space-between', flexWrap: 'nowrap' } },
+            h('span', { className: 'fw-skill-name' }, it.name),
+            h('span', { className: 'fw-row-inline', style: { flexWrap: 'nowrap', gap: 6 } },
+              it.globalEnabled === false ? h(Badge, { tone: 'warn', title: it.globalNote || t('badge.sourceOff') }, t('badge.sourceOff')) : null,
+              it.chars > 0 ? h('span', { className: 'fw-muted', style: { fontSize: 11, whiteSpace: 'nowrap' } }, `≈ ${Math.round(it.chars / 4)} tokens`) : null,
+            ),
+          ),
+          it.description ? h('div', { className: 'fw-muted fw-clamp-2', style: { fontSize: 12 }, title: it.description }, it.description) : null,
+        )),
+        shownList.length > shown.length ? h('div', { className: 'fw-muted', style: { fontSize: 11 } }, `… +${shownList.length - shown.length}`) : null,
+      );
+    }
+    
+    function LoadingBlock({ text = 'Loading…', hint, error, onRetry, retryLabel = 'Retry' }) {
       if (error) {
         return h('div', { style: { padding: '18px 8px', display: 'flex', flexDirection: 'column', gap: 10 } },
           h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, error),
           onRetry ? h('div', null, h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: onRetry }, retryLabel)) : null,
         );
       }
-      return h('div', { style: { padding: '24px 8px', color: 'var(--dsw-alias-label-tertiary)' } }, text);
+      return h('div', { className: 'fw-skeleton-wrap', role: 'status', 'aria-label': text },
+        h('div', { className: 'fw-skeleton-bar', style: { width: '42%', height: 30 } }),
+        h('div', { className: 'fw-card', style: { padding: 14 } },
+          h('div', { className: 'fw-skeleton-bar', style: { width: '28%', marginBottom: 12 } }),
+          h('div', { className: 'fw-skeleton-bar', style: { width: '92%' } }),
+          h('div', { className: 'fw-skeleton-bar', style: { width: '84%' } }),
+          h('div', { className: 'fw-skeleton-bar', style: { width: '88%' } }),
+        ),
+        h('div', { className: 'fw-muted', style: { fontSize: 12 } }, hint || text),
+      );
     }
     
-    Object.assign(exports, { h, Styles, Switch, Modal, Section, ConfirmBanner, Badge, LoadingBlock });
+    /** Single floating toast host (rendered once on shell.overlay) so layout never shifts. */
+    function ToastHost({ controller, t }) {
+      const view = React.useSyncExternalStore(controller.state.subscribe, controller.state.getSnapshot);
+      const migrationNotice = view.data?.migrationNotice;
+      const shownNoticeRef = React.useRef(null);
+      React.useEffect(() => {
+        if (!migrationNotice?.id || shownNoticeRef.current === migrationNotice.id) return undefined;
+        const storageKey = 'dsh-focused-workspaces:migrationNoticeId';
+        try {
+          if (localStorage.getItem(storageKey) === String(migrationNotice.id)) {
+            shownNoticeRef.current = migrationNotice.id;
+            return undefined;
+          }
+          localStorage.setItem(storageKey, String(migrationNotice.id));
+        } catch { /* storage unavailable */ }
+        shownNoticeRef.current = migrationNotice.id;
+        const text = migrationNotice.restoredOwners?.length
+          ? t('migration.restoredBody').replace('{names}', migrationNotice.restoredOwners.join(', '))
+          : t('migration.mergedBody');
+        controller.showToast(text, 'warn');
+        return undefined;
+      }, [migrationNotice?.id, t, controller]);
+      const toast = view.toast;
+      if (!toast) return null;
+      return createPortal(h('div', { className: 'fw-toast-host', role: toast.tone === 'error' ? 'alert' : 'status' },
+        h('div', { className: `fw-toast fw-toast-${toast.tone || 'info'}` },
+          h('span', { className: 'fw-toast-text' }, toast.text),
+          toast.action ? h('button', {
+            type: 'button', className: 'fw-toast-action',
+            onClick: () => { controller.dismissToast(); toast.action.run(); },
+          }, toast.action.label) : null,
+          h('button', { type: 'button', className: 'fw-toast-close', 'aria-label': t('close'), onClick: controller.dismissToast }, '×'),
+        ),
+      ), document.body);
+    }
+    
+    Object.assign(exports, { h, Styles, Switch, Modal, NamePromptModal, ConfirmDialog, Section, Dropdown, Badge, SearchBar, SkillItemsList, LoadingBlock, ToastHost });
     };
     __modules["src/client/controller.js"] = function(exports, require) {
-    const { toggleTopObject, setGroupMembersEnabled, setRulePreset, clearDirRule } = require("lib/policy.mjs");
+    const { toggleTopObject, setGroupMembersEnabled, setRulePreset, setCustomRule, clearDirRule, createPreset, updatePreset, deletePreset, createGroup, renameGroup, deleteGroup, reorderGroups, moveMemberToGroup, setStandaloneItem, assignItem, setLink, setAgentToolSetting } = require("lib/policy.mjs");
     
     const ROUTE_BASE = '/focused-workspaces';
     const PANEL_ID = 'focused-workspaces';
@@ -292,12 +628,36 @@ window.__ModuleLoader__.load({
     function mergeStoreFields(baseData, nextStore) {
       const patch = {};
       for (const key of STORE_FIELDS) if (nextStore[key] !== undefined) patch[key] = nextStore[key];
-      return { ...baseData, ...patch };
+      const merged = { ...baseData, ...patch };
+      const hiddenIds = new Set([
+        ...Object.entries(merged.assignments ?? {}).filter(([, target]) => target !== 'none').map(([id]) => id),
+        ...(merged.standaloneItems ?? []),
+      ]);
+      if (merged.plan?.unassigned && hiddenIds.size) {
+        const u = merged.plan.unassigned;
+        merged.plan = {
+          ...merged.plan,
+          unassigned: {
+            tools: (u.tools ?? []).filter((it) => !hiddenIds.has(it.id)),
+            sections: (u.sections ?? []).filter((it) => !hiddenIds.has(it.id)),
+            contexts: (u.contexts ?? []).filter((it) => !hiddenIds.has(it.id)),
+          },
+        };
+      }
+      return merged;
     }
+    
+    const storeOf = (fn) => (data) => {
+      const r = fn(data);
+      return r && typeof r === 'object' && r.store ? r.store : r;
+    };
     
     function createController() {
       const dialog = createObservable(null);
-      const state = createObservable({ status: 'idle', data: null, error: null, pending: 0, saveError: null, toast: null, mainTab: 'presets' });
+      const state = createObservable({
+        status: 'idle', data: null, error: null, pending: 0, saveError: null, toast: null,
+        mainTab: 'presets', presetDrafts: {}, selectedPresetId: null, lastLoadedAt: null, refreshing: false,
+      });
       let serverRevision = 0;
       let writeChain = Promise.resolve();
       let toastTimer = null;
@@ -308,10 +668,15 @@ window.__ModuleLoader__.load({
         state.set({ ...state.getSnapshot(), ...patch });
       }
     
-      function showToast(text, tone = 'ok') {
+      function dismissToast() {
+        if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+        if (state.getSnapshot().toast) patchState({ toast: null });
+      }
+    
+      function showToast(text, tone = 'info', action = null) {
         if (toastTimer) clearTimeout(toastTimer);
-        patchState({ toast: { text, tone } });
-        toastTimer = setTimeout(() => patchState({ toast: null }), 3600);
+        patchState({ toast: { text, tone, action } });
+        toastTimer = setTimeout(() => patchState({ toast: null }), action ? 6500 : (tone === 'error' ? 6000 : (tone === 'warn' ? 9000 : 3600)));
       }
     
       function applyPendingOptimistic(baseData) {
@@ -328,56 +693,101 @@ window.__ModuleLoader__.load({
         const seq = ++loadSeq;
         const current = state.getSnapshot();
         if (!current.data) patchState({ status: 'loading', error: null });
+        else patchState({ refreshing: true });
         try {
           const res = await fetchJson(`/state${refresh ? '?refresh=1' : ''}`);
           if (seq < loadSeq) return;
-          serverRevision = res.data.revision;
-          patchState({ status: 'ready', data: applyPendingOptimistic(res.data), error: null });
+          serverRevision = Math.max(serverRevision, res.data.revision);
+          patchState({
+            status: 'ready', data: applyPendingOptimistic(res.data), error: null,
+            lastLoadedAt: Date.now(), refreshing: false,
+          });
         } catch (error) {
-          patchState({ status: state.getSnapshot().data ? 'ready' : 'error', error: String(error?.message ?? error) });
+          if (seq < loadSeq) return;
+          patchState({ status: state.getSnapshot().data ? 'ready' : 'error', error: String(error?.message ?? error), refreshing: false });
           throw error;
         }
       }
     
-      /** Enqueue an action strictly one at a time, replaying newer optimistic previews on responses. */
-      function mutate(payload, optimistic) {
+      /** Enqueue an action strictly one at a time; counts pending from enqueue and replays optimistic previews. */
+      function mutate(payload, optimistic, { quiet = false } = {}) {
         const entry = { optimistic };
-        if (optimistic) {
-          pendingOptimistic.push(entry);
-          const current = state.getSnapshot().data;
-          if (current) {
-            try { patchState({ data: mergeStoreFields(current, optimistic(current)) }); } catch { /* server is authoritative */ }
-          }
+        if (optimistic) pendingOptimistic.push(entry);
+    
+        const currentData = state.getSnapshot().data;
+        if (optimistic && currentData) {
+          try { patchState({ data: mergeStoreFields(currentData, optimistic(currentData)), saveError: quiet ? state.getSnapshot().saveError : null }); } catch { /* server authoritative */ }
+        } else if (!quiet) {
+          patchState({ saveError: null });
         }
+        patchState({ pending: state.getSnapshot().pending + 1 });
     
         const task = writeChain.then(async () => {
-          patchState({ pending: state.getSnapshot().pending + 1, saveError: null });
           try {
-            const res = await fetchJson('/mutate', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ ...payload, expectedRevision: serverRevision }),
-            });
-            serverRevision = res.data.revision;
+            let res = null;
+            // CAS 409 means nothing was written: refresh revision and replay the same payload once so
+            // background reconciliation or another window never surfaces a spurious failure to the user.
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              try {
+                res = await fetchJson('/mutate', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ ...payload, expectedRevision: serverRevision }),
+                });
+                break;
+              } catch (error) {
+                const isConflict = error?.code === 'REVISION_CONFLICT' || error?.status === 409;
+                if (!isConflict || attempt === 1) throw error;
+                const fresh = await fetchJson('/state');
+                serverRevision = Math.max(serverRevision, fresh.data?.revision ?? 0);
+                if (fresh.data) patchState({ data: applyPendingOptimistic(fresh.data) });
+              }
+            }
+            if (res.data?.revision) serverRevision = Math.max(serverRevision, res.data.revision);
             pendingOptimistic = pendingOptimistic.filter((e) => e !== entry);
-            patchState({ data: applyPendingOptimistic(res.data) });
+            if (payload.action === 'updatePreset' && payload.presetId) {
+              const currentDraft = state.getSnapshot().presetDrafts[payload.presetId];
+              // Keep edits made while the request was in flight; clear only when draft still matches what was saved.
+              const stillSubmitted = !currentDraft || (currentDraft.name === payload.name
+                && [...currentDraft.disabledIds].sort().join('\n') === [...(payload.disabledIds ?? [])].sort().join('\n'));
+              if (stillSubmitted) clearPresetDraft(payload.presetId);
+            }
+            if (res.data) patchState({ data: applyPendingOptimistic(res.data) });
+            if (res.warning && !quiet) showToast(res.warning, 'warn');
             return res.result ?? null;
           } catch (error) {
             const msg = String(error?.message ?? error);
             pendingOptimistic = pendingOptimistic.filter((e) => e !== entry);
             try {
               const fresh = await fetchJson('/state');
-              serverRevision = fresh.data.revision;
+              serverRevision = Math.max(serverRevision, fresh.data?.revision ?? 0);
               patchState({ data: applyPendingOptimistic(fresh.data) });
             } catch { /* offline host */ }
-            patchState({ saveError: { message: msg, payload, optimistic } });
+            if (!quiet) patchState({ saveError: { message: msg, payload, optimistic } });
             throw error;
           } finally {
             patchState({ pending: Math.max(0, state.getSnapshot().pending - 1) });
           }
         });
         writeChain = task.catch(() => undefined);
-        return task.catch((error) => { console.warn('[focused-workspaces] action failed:', error); return undefined; });
+        return task.catch((error) => {
+          console.warn('[focused-workspaces] action failed:', error);
+          return undefined;
+        });
+      }
+    
+      function setPresetDraft(presetId, patch) {
+        const view = state.getSnapshot();
+        const preset = view.data?.presets?.find((p) => p.id === presetId);
+        if (!preset) return;
+        const prev = view.presetDrafts[presetId] ?? { name: preset.name, disabledIds: [...preset.disabledIds] };
+        patchState({ presetDrafts: { ...view.presetDrafts, [presetId]: { ...prev, ...patch } } });
+      }
+    
+      function clearPresetDraft(presetId) {
+        const next = { ...state.getSnapshot().presetDrafts };
+        delete next[presetId];
+        patchState({ presetDrafts: next });
       }
     
       function exportUrl() {
@@ -398,25 +808,58 @@ window.__ModuleLoader__.load({
         dialog.set(null);
       }
     
+      const runOptimistic = (payload, fn, opts) => mutate(payload, storeOf(fn), opts);
+    
       const actions = {
-        toggleObject: (dir, topId, enabled) => mutate(
-          { action: 'toggleObject', dir, topId, enabled },
-          (data) => toggleTopObject(data, dir, topId, enabled),
+        toggleObject: (dir, topId, enabled) => runOptimistic({ action: 'toggleObject', dir, topId, enabled }, (s) => toggleTopObject(s, dir, topId, enabled)),
+        groupBatch: (dir, memberIds, enabled) => runOptimistic({ action: 'groupBatch', dir, memberIds, enabled }, (s) => setGroupMembersEnabled(s, dir, memberIds, enabled)),
+        setRulePreset: (dir, presetId) => runOptimistic({ action: 'setRulePreset', dir, presetId }, (s) => setRulePreset(s, dir, presetId)),
+        setCustomDisabled: (dir, disabledIds) => runOptimistic({ action: 'setCustomDisabled', dir, disabledIds }, (s) => setCustomRule(s, dir, disabledIds)),
+        clearRule: (dir) => runOptimistic({ action: 'clearRule', dir }, (s) => clearDirRule(s, dir)),
+        restoreRule: (dir, rule) => {
+          if (rule?.kind === 'preset') return actions.setRulePreset(dir, rule.presetId);
+          if (rule?.kind === 'custom') return actions.setCustomDisabled(dir, rule.disabledIds);
+          return actions.clearRule(dir);
+        },
+        createPreset: (name, disabledIds) => mutate(
+          { action: 'createPreset', name, disabledIds },
+          (data) => createPreset(data, { name, disabledIds }).store,
+        ).then((res) => {
+          if (res?.preset?.id) patchState({ selectedPresetId: res.preset.id });
+          return res;
+        }),
+        updatePreset: (presetId, name, disabledIds) => mutate(
+          { action: 'updatePreset', presetId, name, disabledIds },
+          (data) => updatePreset(data, presetId, { name, disabledIds }),
         ),
-        groupBatch: (dir, memberIds, enabled) => mutate(
-          { action: 'groupBatch', dir, memberIds, enabled },
-          (data) => setGroupMembersEnabled(data, dir, memberIds, enabled),
+        deletePreset: (presetId) => runOptimistic({ action: 'deletePreset', presetId }, (s) => deletePreset(s, presetId).store),
+        createGroup: (name) => mutate(
+          { action: 'createGroup', name },
+          (data) => createGroup(data, name).store,
         ),
-        setRulePreset: (dir, presetId) => mutate(
-          { action: 'setRulePreset', dir, presetId },
-          (data) => setRulePreset(data, dir, presetId),
-        ),
-        clearRule: (dir) => mutate({ action: 'clearRule', dir }, (data) => clearDirRule(data, dir)),
+        renameGroup: (groupId, name) => runOptimistic({ action: 'renameGroup', groupId, name }, (s) => renameGroup(s, groupId, name)),
+        deleteGroup: (groupId) => runOptimistic({ action: 'deleteGroup', groupId }, (s) => deleteGroup(s, groupId)),
+        reorderGroups: (orderedIds) => runOptimistic({ action: 'reorderGroups', orderedIds }, (s) => reorderGroups(s, orderedIds)),
+        moveMember: (memberId, groupId) => runOptimistic({ action: 'moveMember', memberId, groupId }, (s) => moveMemberToGroup(s, memberId, groupId ?? null)),
+        setStandalone: (itemId, standalone, opts) => runOptimistic({ action: 'setStandalone', itemId, standalone }, (s) => setStandaloneItem(s, itemId, standalone), opts),
+        assignItem: (itemId, target, opts) => runOptimistic({ action: 'assignItem', itemId, target }, (s) => assignItem(s, itemId, target), opts),
+        setLink: (key, value, opts) => runOptimistic({ action: 'setLink', key, value }, (s) => setLink(s, key, value), opts),
+        setAgentTool: (enabled) => runOptimistic({ action: 'setAgentTool', enabled }, (s) => setAgentToolSetting(s, enabled)),
       };
+    
+      async function batchOwnership(itemIds, kind, targetOrFlag) {
+        const ids = [...itemIds];
+        const results = await Promise.all(ids.map((itemId) => kind === 'assign'
+          ? actions.assignItem(itemId, targetOrFlag, { quiet: true })
+          : actions.setStandalone(itemId, targetOrFlag, { quiet: true })));
+        const failed = results.filter((r) => r === undefined).length;
+        return { ok: ids.length - failed, failed };
+      }
     
       return {
         dialog, state, load, mutate, exportUrl,
-        openDialog, closeDialog, openMainPanel, actions, showToast,
+        openDialog, closeDialog, openMainPanel, actions, batchOwnership,
+        showToast, dismissToast, setPresetDraft, clearPresetDraft,
         retryLast: () => {
           const failed = state.getSnapshot().saveError;
           if (!failed?.payload) return Promise.resolve();
@@ -430,52 +873,10 @@ window.__ModuleLoader__.load({
     };
     __modules["src/client/modal.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Modal, Badge, LoadingBlock, Section } = require("src/client/common.js");
-    const { ObjectEditor } = require("src/client/object-editor.js");
-    const { resolveDirPolicy } = require("lib/policy.mjs");
-    
-    function GroupStrip({ data, dirKey, disabledIds, actions, onManage, t }) {
-      const disabled = new Set(disabledIds);
-      const byId = new Map((data.plan.objects ?? []).map((o) => [o.id, o]));
-      const groups = data.groups ?? [];
-      if (!groups.length) {
-        return h('div', { className: 'fw-banner fw-banner-info', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
-          h('span', { className: 'fw-muted' }, t('noGroups')),
-          h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: onManage }, t('editGroups')),
-        );
-      }
-    
-      return h(Section, {
-        title: t('groups'),
-        count: groups.length,
-        defaultOpen: true,
-        right: h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-ghost', onClick: onManage }, t('editGroups')),
-      },
-        groups.map((g) => {
-          const members = g.memberIds.map((id) => byId.get(id)).filter(Boolean);
-          if (!members.length) return null;
-          // Mirror row switch state (global-disabled switches are also off) so tri-state matches visible switches.
-          const enabledCount = members.filter((m) => !disabled.has(m.id) && m.globalEnabled !== false).length;
-          const tri = enabledCount === members.length ? 'on' : enabledCount === 0 ? 'off' : 'partial';
-          const triLabel = tri === 'on' ? t('groupTriAll') : tri === 'partial' ? t('groupTriPartial') : t('groupTriNone');
-          const nextEnable = tri !== 'on';
-          const toggleActionLabel = nextEnable ? t('groupEnable') : t('groupDisable');
-          return h('div', { key: g.id, className: 'fw-group-row' },
-            h('button', {
-              type: 'button',
-              className: 'fw-tri-btn',
-              title: toggleActionLabel,
-              onClick: () => actions.groupBatch(dirKey, g.memberIds, nextEnable),
-            },
-              h('span', { className: `fw-dot fw-dot-${tri}`, 'aria-hidden': 'true' }),
-              h('span', { style: { fontWeight: 500, flex: 1 } }, g.name),
-              h('span', { className: 'fw-muted', style: { fontSize: 12 } }, `${triLabel} · ${enabledCount}/${members.length}`),
-              h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-brand-primary)' } }, toggleActionLabel),
-            ),
-          );
-        }),
-      );
-    }
+    const { h, Modal, Badge, LoadingBlock, Dropdown, ConfirmDialog } = require("src/client/common.js");
+    const { ObjectSwitches } = require("src/client/object-editor.js");
+    const { PresetCreateModal } = require("src/client/preset-modal.js");
+    const { resolveDirPolicy, normaliseDir, isAncestorDir } = require("lib/policy.mjs");
     
     function WorkspaceModal({ store: dialogStore, controller, t, selectPanel }) {
       const request = React.useSyncExternalStore(dialogStore.subscribe, dialogStore.getSnapshot);
@@ -488,113 +889,179 @@ window.__ModuleLoader__.load({
       const data = view.data;
       const close = controller.closeDialog;
       const modalTitle = `${t('modalTitle')} · ${request.label || ''}`;
+      const [confirmPresetId, setConfirmPresetId] = React.useState(null);
+      const [createOpen, setCreateOpen] = React.useState(false);
     
-      if (!data || view.status === 'loading') {
+      if (!data) {
         return h(Modal, { title: modalTitle, closeLabel: t('close'), onClose: close },
-          view.status === 'error'
-            ? h(LoadingBlock, { error: view.error, onRetry: () => controller.load(true), retryLabel: t('retry') })
-            : h(LoadingBlock, { text: t('loading') }),
+          h(LoadingBlock, {
+            text: t('loading'), hint: t('loadingHint'),
+            error: view.status === 'error' ? view.error : null,
+            onRetry: () => controller.load(false).catch(() => {}), retryLabel: t('retry'),
+          }),
         );
       }
     
-      // Directory key ALWAYS comes from workspace registry path or menu target path — never from title/label.
       const workspaceEntry = (data.dirs ?? []).find((d) => d.id && d.id === request.workspaceId);
       const dir = workspaceEntry?.path || request.path || '';
       if (!dir) {
         return h(Modal, { title: modalTitle, closeLabel: t('close'), onClose: close },
           h('div', { className: 'fw-banner fw-banner-error' }, t('loading')),
-          h('button', { type: 'button', className: 'fw-btn', onClick: () => controller.load(true) }, t('refresh')),
+          h('button', { type: 'button', className: 'fw-btn', onClick: () => controller.load(true).catch(() => {}) }, t('refresh')),
         );
       }
     
       const policy = resolveDirPolicy(data, dir);
-      const hasOwnRule = Boolean(policy.key && policy.key === policy.targetKey);
+      const targetKey = normaliseDir(dir);
+      const ownRuleEntry = data.rules?.[targetKey] ?? null;
+      const hasOwnRule = Boolean(policy.key && policy.key === targetKey);
+      const hasAncestorRule = Object.keys(data.rules ?? {}).some((k) => k !== targetKey && isAncestorDir(k, targetKey));
       const disabledSet = new Set(policy.disabledIds);
-      const approxTokens = Math.round((data.plan.objects ?? []).filter((o) => disabledSet.has(o.id)).reduce((sum, o) => sum + (o.chars || 0), 0) / 4);
+      const approxTokens = Math.round((data.plan.objects ?? []).filter((o) => disabledSet.has(o.id) && o.globalEnabled !== false).reduce((sum, o) => sum + (o.chars || 0), 0) / 4);
     
-      const ruleBadge = (() => {
-        if (policy.source === 'preset') return h(Badge, { title: policy.key }, `${t('ruleSourcePreset')}${policy.presetName}`);
-        if (policy.source === 'preset-inherited') return h(Badge, { tone: 'warn', title: policy.key }, `${t('ruleSourcePresetInh')}${policy.presetName}`);
-        if (policy.source === 'custom') return h(Badge, { title: policy.key }, t('ruleSourceCustom'));
-        if (policy.source === 'custom-inherited') return h(Badge, { tone: 'muted', title: policy.key }, t('ruleSourceCustomInh'));
-        return h(Badge, { tone: 'muted', title: dir }, t('ruleSourceNone'));
-      })();
+      const ruleBadge = h(Badge, {
+        tone: policy.source === 'preset' ? '' : 'muted', title: policy.key,
+      }, ruleBadgeText(policy, t));
     
-      const presetSelectValue = policy.source === 'preset' ? policy.presetId : '';
-      const placeholderLabel = policy.source === 'preset-inherited' ? t('presetPlaceholderInheritedPreset')
-        : policy.source === 'custom-inherited' ? t('presetPlaceholderInherited')
-          : hasOwnRule && policy.kind === 'custom' ? t('presetCustom') : t('presetBind');
+      const resetOptionLabel = hasAncestorRule ? t('inheritParent') : t('defaultAllEnabled');
+      // Only an own binding preselects its preset id; inherited presets show as inherited text and can be clicked to bind explicitly.
+      const presetValue = policy.source === 'preset' && policy.presetId ? policy.presetId : '__custom__';
+      const presetPlaceholder = policy.kind === 'preset'
+        ? (policy.source === 'preset-inherited' ? `${t('ruleSourcePresetInh')}${policy.presetName}` : (policy.presetName || t('presetBind')))
+        : (hasOwnRule ? t('ruleSourceCustom') : resetOptionLabel);
+    
+      const snapshotRule = () => {
+        if (ownRuleEntry) return { ...ownRuleEntry, ...(ownRuleEntry.disabledIds ? { disabledIds: [...ownRuleEntry.disabledIds] } : {}) };
+        if (policy.key === targetKey && policy.kind === 'preset') return { kind: 'preset', presetId: policy.presetId };
+        return { kind: 'custom', disabledIds: [...policy.disabledIds] };
+      };
+    
+      const runResetRule = () => {
+        const snap = snapshotRule();
+        void controller.actions.clearRule(dir).then((res) => {
+          if (res !== undefined) {
+            controller.showToast(resetOptionLabel, 'info', { label: t('undo'), run: () => controller.actions.restoreRule(dir, snap) });
+          }
+        });
+      };
+    
+      const applyPreset = (presetId) => {
+        controller.actions.setRulePreset(dir, presetId);
+      };
+    
+      const notifyDetached = (presetId) => {
+        controller.showToast(t('detachedToCustom'), 'info', { label: t('rebindPreset'), run: () => controller.actions.setRulePreset(dir, presetId) });
+      };
+    
+      const onToggleObject = (topId, enabled) => {
+        const prevPresetId = policy.source === 'preset' ? policy.presetId : null;
+        controller.actions.toggleObject(dir, topId, enabled);
+        if (prevPresetId) notifyDetached(prevPresetId);
+      };
+    
+      const onGroupBatch = (memberIds, enabled) => {
+        const prevPresetId = policy.source === 'preset' ? policy.presetId : null;
+        controller.actions.groupBatch(dir, memberIds, enabled);
+        if (prevPresetId) notifyDetached(prevPresetId);
+      };
     
       const footer = h(React.Fragment, null,
         h('div', { className: 'fw-row-inline' },
-          view.saveError ? h('span', { className: 'fw-error-text' }, `${t('saveFailed')}：${view.saveError.message}`) : h('span', null, view.pending > 0 ? t('saving') : t('saveStatus')),
-          view.saveError ? h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: controller.retryLast }, t('retryAction')) : null,
+          view.saveError
+            ? h('span', { className: 'fw-error-text' }, `${t('saveFailed')}`)
+            : h('span', null, view.pending > 0 ? t('saving') : t('saveStatus')),
+          view.saveError ? h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => { void controller.retryLast(); } }, t('retryAction')) : null,
         ),
         h('div', { className: 'fw-row-inline' },
-          h('button', { type: 'button', className: 'fw-btn', onClick: () => { controller.openMainPanel('presets'); selectPanel(); } }, t('openPanel')),
+          h('button', { type: 'button', className: 'fw-btn', onClick: () => { controller.openMainPanel(); selectPanel(); } }, t('openPanel')),
           h('button', { type: 'button', className: 'fw-btn fw-btn-primary', onClick: close }, t('close')),
         ),
       );
     
-      return h(Modal, { title: modalTitle, subtitle: dir, closeLabel: t('close'), onClose: close, footer },
-        h('div', { className: 'fw-toolbar' },
-          ruleBadge,
-          approxTokens > 0 ? h('span', { className: 'fw-muted', style: { fontSize: 12 } }, `${t('approxSave')} ≈ ${approxTokens} tokens/轮`) : null,
-          h('span', { className: 'fw-spacer' }),
-          h('select', {
-            className: 'fw-select',
-            value: presetSelectValue,
-            'aria-label': t('presetBind'),
-            onChange: (e) => {
-              const v = e.target.value;
-              if (!v) {
-                if (policy.kind === 'preset') controller.mutate({ action: 'setCustomDisabled', dir, disabledIds: policy.disabledIds });
-              } else controller.actions.setRulePreset(dir, v);
-            },
-          },
-            h('option', { value: '' }, placeholderLabel),
-            (data.presets ?? []).map((p) => h('option', { key: p.id, value: p.id }, p.name)),
+      return h(React.Fragment, null,
+        h(Modal, { title: modalTitle, subtitle: dir, closeLabel: t('close'), onClose: close, footer },
+          h('div', { className: 'fw-toolbar' },
+            ruleBadge,
+            approxTokens > 0 ? h('span', { className: 'fw-muted', style: { fontSize: 12 } }, `${t('approxSave')} ≈ ${approxTokens} tokens/轮`) : null,
+            h('span', { className: 'fw-spacer' }),
+            h(Dropdown, {
+              value: presetValue,
+              options: [
+                { value: '__reset__', label: resetOptionLabel },
+                ...(data.presets ?? []).map((p) => ({ value: p.id, label: p.name })),
+              ],
+              placeholder: presetPlaceholder,
+              ariaLabel: t('presetBind'),
+              onChange: (v) => {
+                if (v === '__reset__') { runResetRule(); return; }
+                if (policy.kind === 'custom' && policy.disabledIds.length > 0 && v !== presetValue) {
+                  setConfirmPresetId(v);
+                } else if (v !== presetValue) {
+                  applyPreset(v);
+                }
+              },
+            }),
+            h('button', {
+              type: 'button', className: 'fw-btn',
+              onClick: () => setCreateOpen(true),
+            }, t('presetFromCurrent')),
           ),
-          h('button', {
-            type: 'button',
-            className: 'fw-btn',
-            onClick: () => {
-              controller.mutate({ action: 'copyDirPreset', dir, baseName: request.label || '工作区' }).then((res) => {
-                if (res !== undefined && res !== null) controller.showToast(t('copiedPreset'));
-              });
-            },
-          }, t('copyPreset')),
-          hasOwnRule ? h('button', { type: 'button', className: 'fw-btn fw-btn-ghost', onClick: () => controller.actions.clearRule(dir), title: t('clearRule') }, t('clearRule')) : null,
+    
+          view.error ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, view.error) : null,
+          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('policyDetourHint')),
+    
+          h(ObjectSwitches, {
+            data,
+            disabledIds: policy.disabledIds,
+            onToggleObject,
+            onGroupBatch,
+            showGroupSwitch: true,
+            initialView: 'group',
+            filterLabelKey: 'filter.onlyDisabled',
+            t,
+          }),
+    
+          h('div', { className: 'fw-row-inline fw-muted', style: { fontSize: 12, justifyContent: 'space-between' } },
+            h('span', null, t('ownershipInDiag')),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-ghost', onClick: () => { controller.openMainPanel('diag'); selectPanel(); } }, t('goDiagBtn')),
+          ),
         ),
     
-        view.toast ? h('div', { className: `fw-banner ${view.toast.tone === 'error' ? 'fw-banner-error' : 'fw-banner-info'}`, role: 'status' }, view.toast.text) : null,
-        view.error ? h('div', { className: 'fw-banner fw-banner-error' }, view.error) : null,
+        confirmPresetId ? h(ConfirmDialog, {
+          title: t('presets.bindOverwriteTitle'),
+          body: `${t('presets.bindOverwriteBody')} (${policy.disabledIds.length} ${t('itemsUnit')})`,
+          confirmLabel: t('confirm'), cancelLabel: t('cancel'), t,
+          onCancel: () => setConfirmPresetId(null),
+          onConfirm: () => { const id = confirmPresetId; setConfirmPresetId(null); applyPreset(id); },
+        }) : null,
     
-        h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('policyDetourHint')),
-    
-        h(GroupStrip, { data, dirKey: dir, disabledIds: policy.disabledIds, actions: controller.actions, onManage: () => { controller.openMainPanel('groups'); selectPanel(); }, t }),
-    
-        h(ObjectEditor, {
-          data,
-          disabledIds: policy.disabledIds,
-          onToggleObject: (topId, enabled) => controller.actions.toggleObject(dir, topId, enabled),
-          t,
-          showToolTransfer: false,
-        }),
-    
-        h('div', { className: 'fw-row-inline fw-muted', style: { fontSize: 12, justifyContent: 'space-between' } },
-          h('span', null, t('ownershipInDiag')),
-          h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-ghost', onClick: () => { controller.openMainPanel('diag'); selectPanel(); } }, t('goDiagBtn')),
-        ),
+        createOpen ? h(PresetCreateModal, {
+          data, initialSource: 'current', currentIds: policy.disabledIds,
+          defaultName: request.label || '', sourceTitle: t('presets.sourceCurrent'),
+          controller, t,
+          onClose: () => setCreateOpen(false),
+        }) : null,
       );
     }
     
-    Object.assign(exports, { GroupStrip, WorkspaceModal });
+    function ruleBadgeText(policy, t) {
+      if (policy.source === 'preset') return `${t('ruleSourcePreset')}${policy.presetName}`;
+      if (policy.source === 'preset-inherited') return `${t('ruleSourcePresetInh')}${policy.presetName}`;
+      if (policy.source === 'custom') return t('ruleSourceCustom');
+      if (policy.source === 'custom-inherited') return t('ruleSourceCustomInh');
+      return t('ruleSourceNone');
+    }
+    
+    Object.assign(exports, { WorkspaceModal });
     };
     __modules["src/client/main-panel.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Switch, Section, Badge, LoadingBlock, ConfirmBanner } = require("src/client/common.js");
-    const { ObjectEditor } = require("src/client/object-editor.js");
+    const { h, Switch, Badge, LoadingBlock, ConfirmDialog, Dropdown } = require("src/client/common.js");
+    const { ObjectSwitches } = require("src/client/object-editor.js");
+    const { PresetCreateModal } = require("src/client/preset-modal.js");
+    const { GroupsTab } = require("src/client/groups-panel.js");
+    const { DiagnosticsTab } = require("src/client/diag-panel.js");
+    const { uniquePresetName } = require("lib/policy.mjs");
     
     function MainPanel({ controller, t }) {
       const view = React.useSyncExternalStore(controller.state.subscribe, controller.state.getSnapshot);
@@ -608,6 +1075,10 @@ window.__ModuleLoader__.load({
         ['diag', t('diag.title')],
       ];
     
+      const switchTab = (key) => {
+        controller.state.set({ ...controller.state.getSnapshot(), mainTab: key });
+      };
+    
       const onTabKeyDown = (e) => {
         if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
         e.preventDefault();
@@ -616,19 +1087,19 @@ window.__ModuleLoader__.load({
         switchTab(tabs[next][0]);
       };
     
-      const switchTab = (key) => {
-        controller.state.set({ ...controller.state.getSnapshot(), mainTab: key });
-        if (key === 'diag') controller.load(true).catch(() => {});
-      };
-    
       return h('div', { className: 'fw-page fw-root' },
         h('div', { className: 'fw-page-head' },
-          h('h1', null, t('panel')),
-          view.toast ? h('div', { className: `fw-banner ${view.toast.tone === 'error' ? 'fw-banner-error' : 'fw-banner-info'}`, style: { marginTop: 8 }, role: 'status' }, view.toast.text) : null,
-          view.saveError ? h('div', { className: 'fw-banner fw-banner-error', style: { marginTop: 8, display: 'flex', justifyContent: 'space-between', gap: 10 } },
-            h('span', null, `${t('saveFailed')}：${view.saveError.message}`),
-            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: controller.retryLast }, t('retryAction')),
-          ) : null,
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
+            h('h1', { style: { margin: 0 } }, t('panel')),
+            h('div', { className: 'fw-row-inline', style: { fontSize: 12 } },
+              view.data && view.lastLoadedAt ? h('span', { className: 'fw-muted' }, `${t('updatedAt')} ${new Date(view.lastLoadedAt).toLocaleTimeString()}`) : null,
+              h('span', { className: 'fw-muted', role: 'status' }, view.pending > 0 ? t('saving') : (view.data ? t('savedShort') : '')),
+              h('button', {
+                type: 'button', className: 'fw-btn fw-btn-sm', disabled: view.refreshing,
+                onClick: () => controller.load(true).catch(() => {}),
+              }, t('refresh')),
+            ),
+          ),
         ),
         h('div', { className: 'fw-tabs fw-page-tabs', role: 'tablist', 'aria-label': t('panel'), onKeyDown: onTabKeyDown },
           tabs.map(([key, label]) => h('button', {
@@ -639,8 +1110,20 @@ window.__ModuleLoader__.load({
           }, label)),
         ),
         h('div', { className: 'fw-page-body', role: 'tabpanel', id: `fw-panel-${view.mainTab}`, 'aria-labelledby': `fw-tab-${view.mainTab}` },
-          !view.data ? h(LoadingBlock, { text: t('loading'), error: view.status === 'error' ? view.error : null, onRetry: () => controller.load(true), retryLabel: t('retry') }) : null,
-          view.data && view.mainTab === 'presets' ? h(PresetsTab, { data: view.data, controller, t }) : null,
+          view.error && view.data ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert', style: { marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
+            h('span', null, view.error),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.load(true).catch(() => {}) }, t('retry')),
+          ) : null,
+          view.saveError ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert', style: { marginBottom: 10, display: 'flex', justifyContent: 'space-between', gap: 10 } },
+            h('span', null, `${t('saveFailed')}（${view.saveError.message}）`),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => { void controller.retryLast(); } }, t('retryAction')),
+          ) : null,
+          !view.data ? h(LoadingBlock, {
+            text: t('loading'), hint: t('loadingHint'),
+            error: view.status === 'error' ? view.error : null,
+            onRetry: () => controller.load(false).catch(() => {}), retryLabel: t('retry'),
+          }) : null,
+          view.data && view.mainTab === 'presets' ? h(PresetsTab, { data: view.data, view, controller, t }) : null,
           view.data && view.mainTab === 'groups' ? h(GroupsTab, { data: view.data, controller, t }) : null,
           view.data && view.mainTab === 'diag' ? h(DiagnosticsTab, { data: view.data, controller, t }) : null,
         ),
@@ -653,425 +1136,182 @@ window.__ModuleLoader__.load({
       return true;
     }
     
-    function PresetsTab({ data, controller, t }) {
-      // Lift drafts per preset id so switching left/right never discards unsaved draft edits.
-      const [drafts, setDrafts] = React.useState({});
-      const [selectedId, setSelectedId] = React.useState(data.presets[0]?.id ?? null);
+    function isDraftDirty(draft, preset) {
+      return draft.name !== preset.name || !sameSet(new Set(draft.disabledIds), new Set(preset.disabledIds));
+    }
+    
+    function PresetsTab({ data, view, controller, t }) {
+      const [createModal, setCreateModal] = React.useState(null);
+      const selectedId = view.selectedPresetId ?? data.presets[0]?.id ?? null;
       const selected = data.presets.find((p) => p.id === selectedId) ?? data.presets[0] ?? null;
+      const drafts = view.presetDrafts ?? {};
     
-      const draftFor = (p) => drafts[p.id] ?? p.disabledIds;
-      const dirtyFor = (p) => !sameSet(new Set(draftFor(p)), new Set(p.disabledIds));
+      const draftFor = (p) => drafts[p.id] ?? { name: p.name, disabledIds: p.disabledIds };
+      const dirtyFor = (p) => isDraftDirty(draftFor(p), p);
     
-      return h('div', { className: 'fw-split' },
-        h('div', { className: 'fw-card' },
-          h('div', { className: 'fw-card-head' },
-            h('span', null, t('presets.title')),
-            h('button', {
-              type: 'button', className: 'fw-btn fw-btn-sm fw-btn-primary',
-              onClick: () => {
-                void controller.mutate({ action: 'createPreset', name: t('presets.newDefaultName'), disabledIds: [] })
-                  .then((r) => { if (r?.preset?.id) setSelectedId(r.preset.id); });
-              },
-            }, t('presets.create')),
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('presets.subtitle')),
+        h('div', { className: 'fw-split' },
+          h('div', { className: 'fw-card' },
+            h('div', { className: 'fw-card-head' },
+              h('span', null, t('presets.title')),
+              h('button', {
+                type: 'button', className: 'fw-btn fw-btn-sm fw-btn-primary',
+                onClick: () => setCreateModal({ initialSource: 'blank', defaultName: '' }),
+              }, t('presets.create')),
+            ),
+            data.presets.length === 0
+              ? h('div', { className: 'fw-card-body fw-muted', style: { fontSize: 12 } }, t('presets.selectHintLeft'))
+              : data.presets.map((p) => {
+                  const boundCount = Object.values(data.rules).filter((r) => r.kind === 'preset' && r.presetId === p.id).length;
+                  const active = selected?.id === p.id;
+                  const dirty = dirtyFor(p);
+                  return h('button', {
+                    key: p.id, type: 'button', 'aria-pressed': active ? 'true' : 'false',
+                    className: `fw-list-btn fw-list-row${active ? ' fw-list-row-active' : ''}`,
+                    onClick: () => controller.state.set({ ...controller.state.getSnapshot(), selectedPresetId: p.id }),
+                  },
+                    h('div', { style: { textAlign: 'left', minWidth: 0 } },
+                      h('div', { style: { fontWeight: 500 } },
+                        p.name,
+                        dirty ? h(Badge, { tone: 'warn', style: { marginLeft: 6 } }, t('unsaved')) : null,
+                      ),
+                      h('div', { className: 'fw-muted', style: { fontSize: 12 } }, `${p.disabledIds.length} ${t('itemsUnit')}`),
+                    ),
+                    h(Badge, { tone: 'muted', title: t('presets.boundDirs') }, String(boundCount)),
+                  );
+                }),
           ),
-          data.presets.length === 0 ? h('div', { className: 'fw-card-body fw-muted' }, t('presets.selectHint')) : null,
-          data.presets.map((p) => {
-            const boundCount = Object.values(data.rules).filter((r) => r.kind === 'preset' && r.presetId === p.id).length;
-            const active = selected?.id === p.id;
-            return h('button', {
-              key: p.id, type: 'button', 'aria-pressed': active ? 'true' : 'false',
-              className: `fw-list-btn fw-list-row${active ? ' fw-list-row-active' : ''}`,
-              onClick: () => setSelectedId(p.id),
-            },
-              h('div', { style: { textAlign: 'left' } },
-                h('div', { style: { fontWeight: 500 } }, p.name, dirtyFor(p) ? h('span', { className: 'fw-badge fw-badge-warn', style: { marginLeft: 6 } }, '•') : null),
-                h('div', { className: 'fw-muted', style: { fontSize: 12 } }, `${p.disabledIds.length} ${t('itemsUnit')}`),
-              ),
-              h('span', { className: 'fw-badge fw-badge-muted', title: t('presets.boundDirs') }, `${boundCount}`),
-            );
-          }),
+          selected ? h(PresetEditor, {
+            key: selected.id,
+            preset: selected,
+            draft: draftFor(selected),
+            dirty: dirtyFor(selected),
+            onDraftChange: (patch) => controller.setPresetDraft(selected.id, patch),
+            onDiscard: () => controller.clearPresetDraft(selected.id),
+            onCopyAsNew: () => setCreateModal({
+              initialSource: 'copy', initialSourceId: selected.id, defaultName: `${selected.name} ${t('presets.copySuffix')}`,
+            }),
+            data, controller, t,
+          }) : h('div', { className: 'fw-card fw-card-body fw-muted' }, t('presets.selectHintRight')),
         ),
-        selected ? h(PresetEditor, {
-          preset: selected,
-          draftIds: draftFor(selected),
-          dirty: dirtyFor(selected),
-          onDraftChange: (ids) => setDrafts((prev) => ({ ...prev, [selected.id]: ids })),
-          onSaved: () => setDrafts((prev) => { const next = { ...prev }; delete next[selected.id]; return next; }),
-          data, controller, t,
-        }) : h('div', { className: 'fw-card fw-card-body fw-muted' }, t('presets.selectHint')),
+        createModal ? h(PresetCreateModal, {
+          data, ...createModal, controller, t,
+          onClose: () => setCreateModal(null),
+          onCreated: (id) => controller.state.set({ ...controller.state.getSnapshot(), selectedPresetId: id }),
+        }) : null,
       );
     }
     
-    function PresetEditor({ preset, draftIds, dirty, onDraftChange, onSaved, data, controller, t }) {
-      const [name, setName] = React.useState(preset.name);
+    function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAsNew, data, controller, t }) {
       const [confirmDelete, setConfirmDelete] = React.useState(false);
       const [bindDir, setBindDir] = React.useState('');
     
-      React.useEffect(() => { setName(preset.name); }, [preset.id, preset.name]);
-    
+      const draftIds = draft.disabledIds;
       const draftSet = new Set(draftIds);
       const boundRules = Object.entries(data.rules).filter(([, r]) => r.kind === 'preset' && r.presetId === preset.id);
-      const dirTitle = (key) => data.dirs.find((d) => d.key === key)?.title || key;
+      const unboundDirs = (data.dirs ?? []).filter((d) => !(data.rules[d.key]?.kind === 'preset' && data.rules[d.key]?.presetId === preset.id));
+      const dirPath = (key) => data.dirs.find((d) => d.key === key)?.path || key;
     
       const toggleDraft = (topId, enabled) => {
         const next = new Set(draftIds);
         if (enabled) next.delete(topId);
         else next.add(topId);
-        onDraftChange([...next]);
+        onDraftChange({ disabledIds: [...next] });
       };
     
-      const commitName = () => {
-        const trimmed = name.trim();
-        if (trimmed && trimmed !== preset.name) controller.mutate({ action: 'renamePreset', presetId: preset.id, name: trimmed });
-        else setName(preset.name);
-      };
+      const cleanName = draft.name.trim();
+      const otherPresets = data.presets.filter((p) => p.id !== preset.id);
+      const predictedName = cleanName ? uniquePresetName(otherPresets, cleanName) : '';
+      const nameClash = cleanName && predictedName.toLowerCase() !== cleanName.toLowerCase();
     
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-        h('div', { className: 'fw-banner fw-banner-warn' },
-          `${t('presets.liveBanner')}：${preset.name} · ${boundRules.length} ${t('presets.syncCount')}。${t('presets.editHint')}`),
-        h('div', { className: 'fw-toolbar' },
-          h('input', { className: 'fw-input', value: name, 'aria-label': t('presets.nameLabel'), style: { width: 220 }, onChange: (e) => setName(e.target.value), onBlur: commitName, onKeyDown: (e) => { if (e.key === 'Enter') e.currentTarget.blur(); } }),
-          dirty ? h('span', { className: 'fw-badge fw-badge-warn' }, t('presets.dirty')) : h('span', { className: 'fw-badge' }, t('savedShort')),
-          h('button', {
-            type: 'button', className: 'fw-btn fw-btn-primary', disabled: !dirty,
-            onClick: () => {
-              void controller.mutate({ action: 'updatePresetDisabled', presetId: preset.id, disabledIds: draftIds }).then((res) => {
-                if (res !== undefined) {
-                  onSaved();
-                  controller.showToast(t('presets.savedPreset'));
-                }
-              });
-            },
-          }, `${t('presets.saveDraft')}${boundRules.length ? ` (${boundRules.length})` : ''}`),
-          dirty ? h('button', { type: 'button', className: 'fw-btn', onClick: () => onDraftChange(preset.disabledIds) }, t('presets.discard')) : null,
-          h('span', { className: 'fw-spacer' }),
-          h('button', { type: 'button', className: 'fw-btn', onClick: () => controller.mutate({ action: 'copyPreset', presetId: preset.id, newName: `${preset.name} ${t('presets.copySuffix')}` }) }, t('presets.copy')),
-          h('button', { type: 'button', className: 'fw-btn fw-btn-danger', onClick: () => setConfirmDelete(true) }, t('presets.delete')),
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('presets.editHint')),
+    
+        h('div', { className: 'fw-card' },
+          h('div', { className: 'fw-card-body' },
+            h('div', { className: 'fw-toolbar', style: { flexWrap: 'wrap' } },
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                h('input', {
+                  className: 'fw-input', value: draft.name, 'aria-label': t('presets.nameLabel'),
+                  style: { width: 220 }, placeholder: t('presets.namePlaceholder'),
+                  onChange: (e) => onDraftChange({ name: e.target.value }),
+                }),
+                nameClash ? h('div', { className: 'fw-muted', style: { fontSize: 11 } }, t('presets.duplicateHint').replace('{name}', predictedName)) : null,
+              ),
+              dirty ? h(Badge, { tone: 'warn' }, t('presets.dirty')) : h(Badge, { tone: 'ok' }, t('savedShort')),
+              h('button', {
+                type: 'button', className: 'fw-btn fw-btn-primary', disabled: !dirty || !cleanName,
+                onClick: () => {
+                  void controller.actions.updatePreset(preset.id, cleanName, draftIds).then((res) => {
+                    if (res !== undefined) controller.showToast(t('presets.savedPreset'), 'ok');
+                  });
+                },
+              }, `${t('presets.saveDraft')}${boundRules.length ? ` (${boundRules.length})` : ''}`),
+              h('button', { type: 'button', className: 'fw-btn', disabled: !dirty, onClick: onDiscard }, t('presets.discard')),
+              h('span', { className: 'fw-spacer' }),
+              h('button', { type: 'button', className: 'fw-btn', onClick: onCopyAsNew }, t('presets.copy')),
+              h('button', { type: 'button', className: 'fw-btn fw-btn-danger', onClick: () => setConfirmDelete(true) }, t('presets.delete')),
+            ),
+    
+            h('div', { className: 'fw-muted', style: { fontSize: 12 } },
+              `${boundRules.length} ${t('presets.directBound')}`,
+            ),
+          ),
         ),
-    
-        confirmDelete ? h(ConfirmBanner, {
-          title: t('presets.deleteConfirmTitle'),
-          body: `${t('presets.deleteConfirmBody')}${boundRules.length ? ` (${boundRules.map(([k]) => dirTitle(k)).join(', ')})` : ''}`,
-          confirmLabel: t('presets.confirmDelete'),
-          cancelLabel: t('presets.cancel'),
-          onCancel: () => setConfirmDelete(false),
-          onConfirm: () => { setConfirmDelete(false); controller.mutate({ action: 'deletePreset', presetId: preset.id }); },
-        }) : null,
     
         h('div', { className: 'fw-card' },
           h('div', { className: 'fw-card-head' }, t('presets.boundDirs')),
           h('div', { className: 'fw-card-body' },
             boundRules.length === 0 ? h('div', { className: 'fw-muted' }, t('presets.noneBound')) : boundRules.map(([key]) => h('div', { key, className: 'fw-row-inline', style: { justifyContent: 'space-between' } },
-              h('span', { className: 'fw-mono' }, dirTitle(key)),
-              h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.mutate({ action: 'setCustomDisabled', dir: key, disabledIds: preset.disabledIds }) }, t('presets.keepCustom')),
+              h('span', { className: 'fw-mono', style: { overflowWrap: 'anywhere' }, title: key }, dirPath(key)),
+              h('button', {
+                type: 'button', className: 'fw-btn fw-btn-sm', title: t('presets.keepCustom'),
+                onClick: () => controller.actions.setCustomDisabled(key, preset.disabledIds),
+              }, t('presets.unbind')),
             )),
             h('div', { className: 'fw-row-inline' },
-              h('select', { className: 'fw-select', style: { flex: 1, minWidth: 180 }, value: bindDir, onChange: (e) => setBindDir(e.target.value), 'aria-label': t('presets.bindPlaceholder') },
-                h('option', { value: '' }, t('presets.bindPlaceholder')),
-                (data.dirs ?? []).map((d) => h('option', { key: d.key, value: d.path }, d.title || d.path)),
-              ),
-              h('button', { type: 'button', className: 'fw-btn', disabled: !bindDir, onClick: () => { controller.mutate({ action: 'setRulePreset', dir: bindDir, presetId: preset.id }); setBindDir(''); } }, t('presets.bindAction')),
+              h(Dropdown, {
+                value: bindDir,
+                options: unboundDirs.map((d) => ({ value: d.path, label: d.title || d.path, hint: d.path })),
+                onChange: setBindDir,
+                ariaLabel: t('presets.bindPlaceholder'),
+                placeholder: t('presets.bindPlaceholder'),
+                className: 'fw-bind-dir-select',
+              }),
+              h('button', {
+                type: 'button', className: 'fw-btn', disabled: !bindDir,
+                onClick: () => { controller.actions.setRulePreset(bindDir, preset.id); setBindDir(''); },
+              }, t('presets.bindAction')),
             ),
           ),
         ),
     
         h('div', { className: 'fw-card' },
           h('div', { className: 'fw-card-body' },
-            h(ObjectEditor, { data, disabledIds: draftIds, onToggleObject: toggleDraft, t, showToolTransfer: false }),
-          ),
-        ),
-      );
-    }
-    
-    function GroupsTab({ data, controller, t }) {
-      const [selectedId, setSelectedId] = React.useState(data.groups[0]?.id ?? null);
-      const selected = data.groups.find((g) => g.id === selectedId) ?? data.groups[0] ?? null;
-      const [newName, setNewName] = React.useState('');
-      const [renameText, setRenameText] = React.useState('');
-      const [poolQuery, setPoolQuery] = React.useState('');
-      const [dragOver, setDragOver] = React.useState('');
-      const [confirmDeleteId, setConfirmDeleteId] = React.useState(null);
-    
-      React.useEffect(() => { if (selected) setRenameText(selected.name); }, [selected?.id, selected?.name]);
-    
-      const groupedIds = new Set(data.groups.flatMap((g) => g.memberIds));
-      const poolItems = (data.plan.objects ?? []).filter((o) => !groupedIds.has(o.id) && (!poolQuery.trim() || `${o.title} ${o.subtitle}`.toLowerCase().includes(poolQuery.trim().toLowerCase())));
-    
-      const readDrag = (e) => {
-        try { return JSON.parse(e.dataTransfer.getData('application/x-focused-workspaces') || e.dataTransfer.getData('text/plain')); } catch { return null; }
-      };
-      const writeDrag = (e, payload) => {
-        e.dataTransfer.setData('application/x-focused-workspaces', JSON.stringify(payload));
-        e.dataTransfer.setData('text/plain', JSON.stringify(payload));
-        e.dataTransfer.effectAllowed = 'move';
-      };
-    
-      const moveMember = (memberId, groupId, index) => controller.mutate({ action: 'moveMember', memberId, groupId, index });
-    
-      const renderMemberRow = (memberId, fromGroupId) => {
-        const obj = (data.plan.objects ?? []).find((o) => o.id === memberId);
-        const title = obj?.title ?? memberId;
-        return h('div', {
-          key: `${fromGroupId || 'pool'}:${memberId}`,
-          className: 'fw-item fw-item-main',
-          draggable: true,
-          onDragStart: (e) => writeDrag(e, { type: 'member', id: memberId }),
-          style: { cursor: 'grab', borderBottom: '1px solid var(--dsw-alias-border-l1)', borderRadius: 0 },
-        },
-          h('span', { className: 'fw-muted', title: t('groupsPage.dragTip'), 'aria-hidden': 'true' }, '⠿'),
-          h('div', { className: 'fw-item-text' },
-            h('div', { className: 'fw-item-title' }, title),
-            h('div', { className: 'fw-item-sub' }, obj?.subtitle || memberId),
-          ),
-          h('select', {
-            className: 'fw-select', style: { height: 26, minHeight: 26, fontSize: 12 }, value: fromGroupId ?? '',
-            'aria-label': `${t('groupsPage.moveTo')} ${title}`,
-            onChange: (e) => { const v = e.target.value; moveMember(memberId, v === '' ? null : v); },
-          },
-            h('option', { value: '' }, t('groupsPage.ungrouped')),
-            data.groups.map((g) => h('option', { key: g.id, value: g.id }, g.name)),
-          ),
-        );
-      };
-    
-      const createGroup = () => {
-        void controller.mutate({ action: 'createGroup', name: newName.trim() || t('groupsPage.newDefaultName') })
-          .then((res) => { if (res?.group?.id) setSelectedId(res.group.id); });
-        setNewName('');
-      };
-    
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-        h('div', { className: 'fw-muted' }, t('groupsPage.dragGroupReorder')),
-        h('div', { className: 'fw-split' },
-          h('div', { className: 'fw-card' },
-            h('div', { className: 'fw-card-head' },
-              h('span', null, t('groups')),
-              h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-primary', onClick: createGroup }, t('groupsPage.create')),
-            ),
-            h('div', { style: { padding: 10, borderBottom: '1px solid var(--dsw-alias-border-l1)' } },
-              h('input', { className: 'fw-input', style: { width: '100%' }, placeholder: t('groupsPage.newName'), 'aria-label': t('groupsPage.newName'), value: newName, onChange: (e) => setNewName(e.target.value), onKeyDown: (e) => { if (e.key === 'Enter') createGroup(); } }),
-            ),
-            data.groups.map((g) => {
-              const active = selected?.id === g.id;
-              return h('div', {
-                key: g.id,
-                role: 'button',
-                tabIndex: 0,
-                'aria-pressed': active ? 'true' : 'false',
-                draggable: true,
-                className: `fw-list-row${active ? ' fw-list-row-active' : ''}${dragOver === `row:${g.id}` ? ' fw-drag-over' : ''}`,
-                onClick: () => setSelectedId(g.id),
-                onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedId(g.id); } },
-                onDragStart: (e) => writeDrag(e, { type: 'group', id: g.id }),
-                onDragOver: (e) => { e.preventDefault(); setDragOver(`row:${g.id}`); },
-                onDragLeave: () => setDragOver(''),
-                onDrop: (e) => {
-                  e.preventDefault();
-                  setDragOver('');
-                  const payload = readDrag(e);
-                  if (!payload) return;
-                  if (payload.type === 'member' && payload.id) moveMember(payload.id, g.id);
-                  else if (payload.type === 'group' && payload.id && payload.id !== g.id) {
-                    const ids = data.groups.map((x) => x.id).filter((id) => id !== payload.id);
-                    const at = ids.indexOf(g.id);
-                    ids.splice(at < 0 ? ids.length : at, 0, payload.id);
-                    controller.mutate({ action: 'reorderGroups', orderedIds: ids });
-                  }
-                },
-              },
-                h('div', null, h('div', null, g.name), h('div', { className: 'fw-muted', style: { fontSize: 11 } }, `${g.memberIds.length}`)),
-                h('span', { className: 'fw-muted', 'aria-hidden': 'true' }, '⠿'),
-              );
+            h(ObjectSwitches, {
+              data, disabledIds: draftIds, onToggleObject: toggleDraft, t,
+              showGroupSwitch: false, initialView: 'group', filterLabelKey: 'filter.onlyDisabledDraft', mode: 'draft',
             }),
           ),
-    
-          selected ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-            h('div', { className: 'fw-card' },
-              h('div', { className: 'fw-card-head' },
-                h('input', {
-                  className: 'fw-input', value: renameText, 'aria-label': t('presets.nameLabel'),
-                  onChange: (e) => setRenameText(e.target.value),
-                  onBlur: () => { if (renameText.trim() && renameText.trim() !== selected.name) controller.mutate({ action: 'renameGroup', groupId: selected.id, name: renameText.trim() }); },
-                  onKeyDown: (e) => { if (e.key === 'Enter') e.currentTarget.blur(); },
-                }),
-                h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-danger', onClick: () => setConfirmDeleteId(selected.id) }, t('groupsPage.delete')),
-              ),
-              confirmDeleteId === selected.id ? h('div', { style: { padding: '10px 14px 0' } },
-                h(ConfirmBanner, {
-                  title: t('groupsPage.deleteConfirmTitle'),
-                  body: t('groupsPage.deleteConfirmBody'),
-                  confirmLabel: t('groupsPage.confirmDelete'),
-                  cancelLabel: t('presets.cancel'),
-                  onCancel: () => setConfirmDeleteId(null),
-                  onConfirm: () => { setConfirmDeleteId(null); controller.mutate({ action: 'deleteGroup', groupId: selected.id }); },
-                }),
-              ) : null,
-              h('div', { className: 'fw-card-body' },
-                h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('groupsPage.members')),
-                selected.memberIds.length ? selected.memberIds.map((id) => renderMemberRow(id, selected.id)) : h('div', { className: 'fw-muted' }, '—'),
-              ),
-            ),
-            h(PoolCard, { poolItems, renderMemberRow, poolQuery, setPoolQuery, t }),
-          ) : h('div', { className: 'fw-card' },
-            h('div', { className: 'fw-card-body fw-muted' }, t('groupsPage.noGroupSelected')),
-            h(PoolCard, { poolItems, renderMemberRow, poolQuery, setPoolQuery, t }),
-          ),
         ),
-      );
-    }
     
-    function PoolCard({ poolItems, renderMemberRow, poolQuery, setPoolQuery, t }) {
-      return h('div', { className: 'fw-card' },
-        h('div', { className: 'fw-card-head' }, t('groupsPage.pool'), h('span', { className: 'fw-badge fw-badge-muted' }, String(poolItems.length))),
-        h('div', { className: 'fw-card-body' },
-          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('groupsPage.poolHint')),
-          h('input', { className: 'fw-input', placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'), value: poolQuery, onChange: (e) => setPoolQuery(e.target.value) }),
-        ),
-        h('div', { style: { maxHeight: 360, overflowY: 'auto' } },
-          poolItems.slice(0, 150).map((o) => renderMemberRow(o.id, null)),
-          poolItems.length > 150 ? h('div', { className: 'fw-muted', style: { padding: 8 } }, `… +${poolItems.length - 150}`) : null,
-        ),
-      );
-    }
-    
-    function DiagnosticsTab({ data, controller, t }) {
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
-        data.loadBackupPath ? h('div', { className: 'fw-banner fw-banner-error' }, `${t('diag.loadBackup')}：${data.loadBackupPath}`) : null,
-        h(UnassignedCard, { data, controller, t }),
-        h(LinksCard, { data, controller, t }),
-        h('div', { className: 'fw-card' },
-          h('div', { className: 'fw-card-head' },
-            h('span', null, t('diag.liveTitle')),
-            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.load(true) }, t('refresh')),
-          ),
-          h('div', { style: { overflowX: 'auto' } },
-            !data.diagnostics?.sessions?.length ? h('div', { className: 'fw-card-body fw-muted' }, t('diag.emptySessions')) : h('table', { className: 'fw-table' },
-              h('thead', null, h('tr', null, h('th', null, t('diag.colSession')), h('th', null, t('diag.colCwd')), h('th', null, t('diag.colRule')), h('th', null, t('diag.colCounts')))),
-              h('tbody', null, data.diagnostics.sessions.map((s) => h('tr', { key: s.sessionId },
-                h('td', { className: 'fw-mono' }, s.sessionId.slice(0, 12)),
-                h('td', { className: 'fw-mono' }, s.cwd),
-                h('td', null, s.policy?.presetName || s.policy?.source || '—'),
-                h('td', null, `${s.counts.tools} ${t('unit.tools')} · ${s.counts.sections} ${t('unit.sections')} · ${s.counts.skills} ${t('unit.skills')}`),
-              ))),
-            ),
-          ),
-        ),
-        h('div', { className: 'fw-card' },
-          h('div', { className: 'fw-card-head' }, t('diag.logs')),
-          h('div', { className: 'fw-card-body' },
-            h('div', { className: 'fw-row-inline', style: { justifyContent: 'space-between' } },
-              h('span', null, t('diag.agentTool')),
-              h(Switch, { checked: data.settings?.agentTool !== false, onChange: (next) => controller.mutate({ action: 'setAgentTool', enabled: next }), label: t('diag.agentTool') }),
-            ),
-            h('div', { className: 'fw-muted fw-mono' }, `${t('diag.storagePath')}: ${data.storePath}`),
-            h('div', null, h('a', { className: 'fw-btn fw-btn-sm', href: controller.exportUrl(), download: true }, t('diag.exportBackup'))),
-            data.events?.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-              data.events.map((ev, i) => h('div', { key: `${ev.at}-${i}`, className: ev.level === 'error' ? 'fw-error-text' : 'fw-warn-text', style: { fontSize: 12 } }, `[${new Date(ev.at).toLocaleTimeString()}] ${ev.message}`)),
-            ) : h('div', { className: 'fw-muted' }, t('diag.noLogs')),
-          ),
-        ),
-      );
-    }
-    
-    function UnassignedCard({ data, controller, t }) {
-      const [query, setQuery] = React.useState('');
-      const owners = (data.plan.objects ?? []).filter((o) => /^(bundle|builtin|row):/.test(o.id) && !o.missing);
-      const filter = (items) => (items ?? []).filter((it) => !query.trim() || it.name.toLowerCase().includes(query.trim().toLowerCase()));
-    
-      const renderGroup = (title, items) => {
-        const list = filter(items);
-        if (!list.length) return null;
-        return h(Section, { key: title, title, count: list.length },
-          list.slice(0, 80).map((it) => h('div', { key: it.id, className: 'fw-item fw-item-main', style: { borderBottom: '1px solid var(--dsw-alias-border-l1)', borderRadius: 0 } },
-            h('div', { className: 'fw-item-text' },
-              h('div', { className: 'fw-mono' }, it.name, h('span', { className: 'fw-muted' }, ` · ${it.chars} chars`)),
-              it.preview ? h('div', { className: 'fw-item-sub' }, it.preview.slice(0, 120)) : null,
-            ),
-            h('select', { className: 'fw-select', style: { maxWidth: 200, height: 28, minHeight: 28 }, value: '', 'aria-label': `${t('diag.chooseOwner')} ${it.name}`, onChange: (e) => { if (e.target.value) controller.mutate({ action: 'assignItem', itemId: it.id, target: e.target.value }); } },
-              h('option', { value: '' }, t('diag.chooseOwner')),
-              owners.map((o) => h('option', { key: o.id, value: o.id }, o.title)),
-            ),
-            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.mutate({ action: 'setStandalone', itemId: it.id, standalone: true }) }, t('diag.makeStandalone')),
-          )),
-          list.length > 80 ? h('div', { className: 'fw-muted', style: { padding: 8 } }, `… +${list.length - 80}`) : null,
-        );
-      };
-    
-      const total = (data.plan.unassigned?.tools?.length ?? 0) + (data.plan.unassigned?.sections?.length ?? 0) + (data.plan.unassigned?.contexts?.length ?? 0);
-    
-      return h('div', { className: 'fw-card' },
-        h('div', { className: 'fw-card-head' }, t('diag.unassignedTitle')),
-        h('div', { className: 'fw-card-body' },
-          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.unassignedHint')),
-          h('input', { className: 'fw-input', placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'), value: query, onChange: (e) => setQuery(e.target.value) }),
-        ),
-        h('div', { style: { padding: '0 12px 12px' } },
-          renderGroup(t('detail.tools'), data.plan.unassigned?.tools),
-          renderGroup(t('detail.sections'), data.plan.unassigned?.sections),
-          renderGroup(t('detail.contexts'), data.plan.unassigned?.contexts),
-          total === 0 ? h('div', { className: 'fw-muted', style: { padding: 8 } }, '✓') : null,
-        ),
-      );
-    }
-    
-    function LinksCard({ data, controller, t }) {
-      const [q, setQ] = React.useState('');
-      const bundles = (data.plan.objects ?? []).filter((o) => o.kind === 'bundle');
-      const linkTargetBundle = (obj) => {
-        if (data.links?.[obj.key] !== undefined) return data.links[obj.key];
-        return obj.currentBundleId ?? '__auto__';
-      };
-    
-      // Gather MCP link rows from all known servers, and skill link rows from all skills (including bundle-linked ones).
-      const mcpRows = (data.plan.mcpAllServers ?? []).map((srv) => {
-        const linkKey = `mcp:${srv}`;
-        const owner = (data.plan.objects ?? []).find((o) => o.mcpServers?.includes(srv));
-        return { key: `mcp:${srv}`, label: srv, currentBundleId: owner?.kind === 'bundle' ? owner.id : null };
-      });
-    
-      const skillNameSet = new Set();
-      for (const o of data.plan.objects ?? []) for (const s of o.skills ?? []) skillNameSet.add(s);
-      const skillRows = [...skillNameSet].sort().filter((n) => !q.trim() || n.toLowerCase().includes(q.trim().toLowerCase())).map((name) => {
-        const linkKey = `skill:${name}`;
-        const owner = (data.plan.objects ?? []).find((o) => o.skills?.includes(name) && /^(bundle|builtin):/.test(o.id));
-        return { key: linkKey, label: name, currentBundleId: owner ? owner.id : null };
-      });
-    
-      const linkSelect = (row) => {
-        const value = data.links?.[row.key] ?? (row.currentBundleId ?? '__auto__');
-        return h('select', {
-          className: 'fw-select', style: { maxWidth: 260, height: 28, minHeight: 28 }, value,
-          'aria-label': `${t('diag.linksTitle')} ${row.label}`,
-          onChange: (e) => {
-            const v = e.target.value;
-            controller.mutate({ action: 'setLink', key: row.key, value: v === '__auto__' ? null : v });
+        confirmDelete ? h(ConfirmDialog, {
+          title: t('presets.deleteConfirmTitle'),
+          body: `${t('presets.deleteConfirmBody')}${boundRules.length ? ` (${boundRules.map(([k]) => dirPath(k)).join(', ')})` : ''}`,
+          confirmLabel: t('presets.confirmDelete'),
+          cancelLabel: t('cancel'), danger: true, t,
+          onCancel: () => setConfirmDelete(false),
+          onConfirm: () => {
+            setConfirmDelete(false);
+            onDiscard();
+            controller.actions.deletePreset(preset.id);
           },
-        },
-          h('option', { value: '__auto__' }, t('diag.autoLink')),
-          h('option', { value: 'independent' }, t('diag.independentOption')),
-          bundles.map((b) => h('option', { key: b.id, value: b.id }, `${t('diag.linkToBundle')}：${b.title}`)),
-        );
-      };
-    
-      return h('div', { className: 'fw-card' },
-        h('div', { className: 'fw-card-head' }, t('diag.linksTitle')),
-        h('div', { className: 'fw-card-body' },
-          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.linksHint')),
-          h(Section, { title: t('diag.linkMcpTitle'), count: mcpRows.length, defaultOpen: false },
-            mcpRows.map((row) => h('div', { key: row.key, className: 'fw-row-inline', style: { justifyContent: 'space-between', padding: '4px 0' } }, h('span', null, row.label), linkSelect(row))),
-          ),
-          h('div', { style: { marginTop: 8 } },
-            h('input', { className: 'fw-input', placeholder: `${t('diag.linkSkillTitle')} · ${t('search.placeholder')}`, 'aria-label': t('search.placeholder'), value: q, onChange: (e) => setQ(e.target.value) }),
-          ),
-          h('div', { style: { maxHeight: 240, overflowY: 'auto' } },
-            skillRows.slice(0, 40).map((row) => h('div', { key: row.key, className: 'fw-row-inline', style: { justifyContent: 'space-between', padding: '4px 0' } }, h('span', null, row.label), linkSelect(row))),
-            skillRows.length > 40 ? h('div', { className: 'fw-muted', style: { fontSize: 12, padding: 4 } }, `… +${skillRows.length - 40}`) : null,
-          ),
-        ),
+        }) : null,
       );
     }
     
-    Object.assign(exports, { MainPanel });
+    Object.assign(exports, { MainPanel, isDraftDirty });
     };
     __modules["src/client/locales.js"] = function(exports, require) {
     const NS = 'dsh-focused-workspaces';
@@ -1091,102 +1331,139 @@ window.__ModuleLoader__.load({
       menu: '专注规则…',
       modalTitle: '专注规则',
       close: '关闭',
+      cancel: '取消',
       loading: '正在读取…',
+      loadingHint: '首次扫描本机插件与技能清单可能需要几秒…',
       refresh: '刷新',
       savedShort: '已保存',
+      unsaved: '未保存',
       itemsUnit: '项',
       saveStatus: '已自动保存 · 从下一轮模型请求生效',
       saving: '正在保存…',
-      saveFailed: '保存失败，已同步回服务端状态',
+      saveFailed: '保存失败：修改未生效，已恢复服务端状态（未提交的草稿仍保留）',
       retry: '重试',
       retryAction: '重试刚才操作',
-      openPanel: '打开完整面板',
-      ruleSourceNone: '默认：全部启用',
-      ruleSourceCustom: '本目录自定义规则',
+      openPanel: '在完整面板中打开',
+      updatedAt: '更新于',
+      create: '创建',
+      confirm: '确认',
+    
+      ruleSourceNone: '默认全部启用',
+      ruleSourceCustom: '自定义规则',
       ruleSourceCustomInh: '继承父目录规则',
       ruleSourcePreset: '绑定预设：',
       ruleSourcePresetInh: '继承父目录预设：',
-      presetPlaceholderInherited: '继承父目录规则（选预设覆盖）',
-      presetPlaceholderInheritedPreset: '继承父目录预设（选预设覆盖）',
-      clearRule: '清除本目录单独规则',
-      presetBind: '绑定预设…',
-      presetCustom: '自定义清单',
-      copyPreset: '一键复制为新预设',
-      copiedPreset: '已复制为新预设，可在左侧栏“专注工作区”面板的“预设”中改名或编辑',
+      clearRule: '恢复继承/默认',
+      defaultAllEnabled: '默认全部启用',
+      inheritParent: '继承父目录规则',
+      presetBind: '绑定预设',
+      presetFromCurrent: '从当前清单新建预设…',
       approxSave: '预计节省',
-      groups: '场景分组（按组对当前工作区批量启停）',
+      groups: '分组',
       groupEnable: '启用整组',
       groupDisable: '禁用整组',
       groupTriAll: '全部启用',
       groupTriPartial: '部分启用',
       groupTriNone: '全部禁用',
-      noGroups: '还没有场景分组。可在左侧栏“专注工作区”面板的“分组”页创建和拖拽归类。',
-      editGroups: '管理分组',
-      ownershipInDiag: '详情为只读预览；归属认领、改归属和关联矫正请前往诊断页。',
-      goDiagBtn: '前往诊断页',
+      globalOffSuffix: '项来源全局已停用',
+      noGroups: '还没有分组。可在左侧栏「专注工作区」面板的「分组」页创建和拖拽归类。',
+      ownershipInDiag: '归属认领与关联矫正会全局生效 →',
+      goDiagBtn: '前往诊断',
+      detachedToCustom: '已转为自定义规则（不影响预设本身）',
+      rebindPreset: '重新绑定预设',
+      undo: '撤销',
+      ruleRestored: '已恢复原规则',
+      viewGroup: '按分组',
+      viewType: '按类型',
+      ungrouped: '未分组',
     
-      kind: { bundle: '插件', mcp: 'MCP', skill: '技能', builtin: '内置', row: '插件', item: '独立' },
-      part: { plugins: '插件', mcp: '独立 MCP 服务器', skills: '独立技能', builtins: '内置功能与插件行', other: '其他独立项' },
+      kind: { bundle: '插件', mcp: 'MCP', skill: '技能', builtin: '内置', row: '插件', item: '单项' },
+      part: { plugins: '插件', mcp: '独立 MCP 服务器', skills: '独立技能', builtins: '内置功能与插件行', other: '独立单项' },
       unit: { tools: '工具', sections: '段提示词', contexts: '段上下文', skills: '技能', mcp: 'MCP' },
-      empty: { summary: '当前未贡献可见工具或提示词', section: '当前分区没有符合条件的对象' },
-      search: { placeholder: '筛选名称、包名或描述…' },
-      filter: { onlyDisabled: '只看本工作区已禁用' },
-      switch: { label: '切换工作区启用状态：', enabled: '在此工作区启用中', disabled: '在此工作区已禁用（点击恢复）' },
+      empty: { summary: '当前未贡献可见工具或提示词', section: '当前分区没有符合条件的对象', group: '该分组暂无成员' },
+      search: { placeholder: '搜索插件、技能或描述…', clear: '清除搜索', noResults: '没有匹配的条目' },
+      filter: { onlyDisabled: '只看已禁用或全局停用项', onlyDisabledDraft: '只看草稿中已禁用' },
+      switch: {
+        label: '切换工作区启用状态：', enabled: '在此工作区启用中', disabled: '在此工作区已禁用（点击恢复）',
+        resumeAfterGlobal: '全局恢复后生效', ruleKeptGlobalOff: '工作区未禁用，全局恢复后自动生效',
+      },
+      migration: {
+        mergedBody: '插件自带技能已改为随插件整包开关，旧的单技能禁用与分组残留引用已自动清理。',
+        restoredBody: '插件自带技能已改为随插件整包开关。注意：以下来源中原先单独禁用的部分技能已随插件恢复启用：{names}',
+      },
       badge: { sourceOff: '全局已停用', missing: '当前未发现' },
-      detail: { show: '详情', hide: '收起', tools: '关联工具', sections: '提示词段（section）', contexts: '运行时上下文（context）', skills: '连带技能', mcp: '连带 MCP 服务器', skillDesc: '技能描述' },
-      unlink: { mcp: '解除与插件包的关联，改为独立 MCP' },
-      transfer: { label: '调整归属', placeholder: '改归属…', auto: '恢复自动归属', unassign: '退回未归属', detailsToggle: '调整单项归属…' },
-      standalone: { remove: '取消独立项', removeHint: '取消独立项并同时清除它现有的禁用引用（不会留下隐藏禁用）' },
-      policyDetourHint: '手动改动开关会把当前完整生效清单固化为本目录自定义规则，不会改动原预设或父目录。',
+      detail: { show: '详情', hide: '收起', expandSkills: '展开自带技能', tools: '关联工具', sections: '提示词段（section）', contexts: '运行时上下文（context）', skills: '自带技能（随整包启停）', mcp: '连带 MCP 服务器', skillDesc: '技能描述' },
+      standalone: { remove: '取消单独成项', removeHint: '取消单独成项并清除它的独立禁用引用' },
+      policyDetourHint: '手动开关或按组启停会把当前生效清单固化为本目录自定义规则，不改动原预设或父目录。',
     
       presets: {
-        title: '全局预设库',
-        newDefaultName: '新预设',
-        create: '新建空白预设',
-        selectHint: '左侧选择或新建一个预设开始编辑',
+        title: '预设',
+        subtitle: '可复用到多个目录的屏蔽清单（不同于宿主的 Agent 预设）。',
+        create: '新建预设',
+        createTitle: '新建预设',
+        createConfirm: '创建预设',
+        selectHintLeft: '还没有预设，点击上方「新建预设」创建',
+        selectHintRight: '在左侧选择一个预设开始编辑，或点击「新建预设」',
         boundDirs: '绑定目录',
-        keepCustom: '解绑为自定义并保留清单',
+        keepCustom: '解绑（保留清单为自定义规则）',
         noneBound: '暂无目录绑定此预设',
-        editHint: '编辑内容是本地草稿，点击“保存预设”后一次性同步到所有绑定目录',
-        dirty: '草稿有未保存更改',
+        editHint: '名称与开关一起作为本地草稿，点击「保存预设」后一次性生效到绑定目录。',
+        dirty: '未保存更改',
         saveDraft: '保存预设',
         discard: '放弃更改',
         nameLabel: '预设名称',
         copy: '另存副本',
         copySuffix: '副本',
         delete: '删除预设',
-        deleteConfirmTitle: '确认删除该预设？',
-        deleteConfirmBody: '绑定它的目录会自动把当前清单固化为各自的自定义规则，原有屏蔽保持不变。确定删除？',
-        confirmDelete: '确认删除',
-        cancel: '取消',
-        bindPlaceholder: '选择工作区或目录…',
+        deleteConfirmTitle: '删除该预设？',
+        deleteConfirmBody: '绑定它的目录会保留当前清单并转为各自的自定义规则，原有屏蔽不变。',
+        confirmDelete: '删除',
+        bindPlaceholder: '选择要绑定的工作区或目录…',
         bindAction: '绑定',
-        liveBanner: '正在编辑全局预设',
-        syncCount: '个绑定目录',
+        liveBanner: '正在编辑预设',
+        directBound: '个直接绑定目录',
+        inheritedBound: '个规则目录会同步受影响（含继承）',
         savedPreset: '预设已保存并同步到绑定目录',
+        sourceLabel: '初始内容',
+        sourceBlank: '空白预设',
+        sourceCopy: '复制现有预设',
+        sourceCurrent: '当前工作区清单',
+        duplicateHint: '已存在同名预设，保存时将命名为「{name}」',
+        nameRequired: '请输入名称',
+        namePlaceholder: '例如：前端调试',
+        bindOverwriteTitle: '切换为该预设？',
+        bindOverwriteBody: '当前目录有非空的自定义禁用清单，切换预设将用预设清单覆盖它（切换前清单已显示在下方，请确认）。',
+        unbind: '解绑',
       },
     
       groupsPage: {
-        title: '场景分组定义',
-        newDefaultName: '场景分组',
-        newName: '新分组名称',
+        title: '分组',
+        subtitle: '在这里整理分组归属与顺序；启停开关在各工作区的专注规则弹窗里设置。',
         create: '新建分组',
-        members: '组内成员',
-        pool: '未分组对象池',
-        poolHint: '把对象从未分组池拖到分组上，或拖到左侧某个分组；也可用右侧下拉菜单归类。',
-        moveTo: '移到…',
-        ungrouped: '移出分组',
+        createTitle: '新建分组',
+        renameTitle: '重命名分组',
+        renameAction: '重命名',
+        nameLabel: '分组名称',
+        namePlaceholder: '例如：前端调试',
         delete: '删除分组',
-        deleteConfirmTitle: '确认删除分组？',
-        deleteConfirmBody: '只删除分组定义和成员归属，不改变各工作区现有的启用或禁用状态。',
-        confirmDelete: '确认删除',
-        noGroupSelected: '左侧选择一个分组，或新建一个分组',
-        dragGroupReorder: '拖动左侧分组行可调整顺序；拖动对象到分组上可归类。',
-        dragTip: '拖拽归类',
+        deleteConfirmTitle: '删除该分组？',
+        deleteConfirmBody: '只解散分组和成员归属，不改变各工作区现有的启用或禁用状态。当前组内成员数：',
+        confirmDelete: '删除分组',
+        pool: '未分组',
+        poolHint: '把成员拖到这里即可移出分组；也可用每行右侧菜单「移动到」归类。',
+        moveTo: '移动到…',
+        moveUp: '上移',
+        moveDown: '下移',
+        moreActions: '更多操作',
+        showAll: '显示全部',
+        showMore: '显示更多',
+        dragTip: '拖拽到分组或未分组栏归类',
+        dragGroupTip: '拖动调整分组顺序',
       },
     
       diag: {
-        title: '诊断与归属矫正',
+        title: '诊断',
+        globalScopeHint: '这里调整的是全局归属关系（决定对象如何组织成开关），不会改变各工作区当前的启用或禁用状态。未归属项默认保持启用，不影响使用。',
         liveTitle: '活跃会话命中情况',
         colSession: '会话',
         colCwd: '实时目录',
@@ -1194,14 +1471,42 @@ window.__ModuleLoader__.load({
         colCounts: '屏蔽统计',
         emptySessions: '当前还没有已绑定的活跃会话记录',
         unassignedTitle: '未归属上下文项',
-        unassignedHint: '这些工具、提示词段或运行时上下文暂未自动归入任何插件/内置模块，默认保持启用。可认领给某个插件（只改归属），或显式标为独立项在工作区开关。',
-        makeStandalone: '标为独立项',
+        unassignedTools: '未归属工具',
+        unassignedSections: '未归属提示词段',
+        unassignedContexts: '未归属上下文',
+        unassignedHint: '以下项目暂未匹配到唯一来源。可认领给某个插件包或内置模块（只改归属组织方式），或单独成项后在各工作区开关。',
+        makeStandalone: '单独成项',
         chooseOwner: '选择归属对象…',
+        ownerSearchPlaceholder: '搜索插件包、模块名…',
+        manualTitle: '已手动矫正的归属与独立项',
+        manualHint: '在这里查看、修改或撤销你手动指定的归属与单独成项，一键恢复自动推断。',
+        emptyManual: '暂无手动指定的归属或单独成项',
+        manualOwnerTag: '手动归属',
+        forcedUnassigned: '强制不归属',
+        missingLinkTarget: '目标当前不存在，可改选恢复自动关联清除',
+        manualStandaloneTag: '单独成项',
+        restoreAuto: '恢复自动归属',
+        changeOwner: '改为…',
+        batchSelectedPrefix: '已选 ',
+        batchAssign: '批量认领给…',
+        batchStandalone: '批量单独成项',
+        batchClear: '清空选择',
+        batchSummaryPrefix: '批量处理完成：',
+        batchSummaryOk: ' 项成功',
+        batchSummaryFail: ' 项失败',
+        charsUnit: '字符',
+        reasonNote: '前缀与多个来源重名或未能自动匹配',
+        copyId: '复制会话 ID',
+        copiedId: '已复制会话 ID',
+        missingRefs: '规则中引用但当前缺失的对象（保留配置，不会误屏蔽其它项）',
+        inventoryWarn: '采集警告',
+        techTitle: '技术详情与运行记录',
         linksTitle: 'MCP 与技能关联矫正',
-        linksHint: '在这里可以查看和撤销任何关联：选择“保持独立”或“恢复自动关联”。修改后旧独立 id 的禁用引用会自动清理。',
+        linksHint: '矫正 MCP 服务器或技能跟随哪个插件包启停。插件自带技能随整包开关（可选关联到其他包矫正归属），只有独立技能可设为“不关联插件包”单独管理。',
         linkToBundle: '关联到插件包',
         autoLink: '恢复自动关联',
-        independentOption: '保持独立',
+        independentOption: '不关联插件包（单独管理）',
+        independentOwnedHint: '已归属插件或模块，需随整包启停',
         linkMcpTitle: 'MCP 服务器关联',
         linkSkillTitle: '技能关联（含插件包内技能）',
         exportBackup: '下载配置备份',
@@ -1210,6 +1515,8 @@ window.__ModuleLoader__.load({
         logs: '最近警告与错误记录',
         noLogs: '暂无异常记录',
         loadBackup: '检测到原配置文件损坏并已备份原文件',
+        showMore: '显示更多',
+        showAll: '显示全部',
       },
     };
     
@@ -1218,64 +1525,84 @@ window.__ModuleLoader__.load({
       menu: 'Focus rules…',
       modalTitle: 'Focus rules',
       close: 'Close',
+      cancel: 'Cancel',
       loading: 'Loading…',
+      loadingHint: 'First scan of local plugins and skills may take a few seconds…',
       refresh: 'Refresh',
       savedShort: 'Saved',
+      unsaved: 'Unsaved',
       itemsUnit: 'items',
       saveStatus: 'Saved automatically · applies from the next model request',
       saving: 'Saving…',
-      saveFailed: 'Save failed; resynced with server state',
+      saveFailed: 'Save failed: change did not apply and server state was restored (local drafts are kept)',
       retry: 'Retry',
       retryAction: 'Retry last action',
-      openPanel: 'Open full panel',
-      ruleSourceNone: 'Default: all enabled',
-      ruleSourceCustom: 'Custom rule for this folder',
-      ruleSourceCustomInh: 'Inherited folder rule',
+      openPanel: 'Open in full panel',
+      updatedAt: 'Updated',
+      create: 'Create',
+      confirm: 'Confirm',
+    
+      ruleSourceNone: 'All enabled by default',
+      ruleSourceCustom: 'Custom rule',
+      ruleSourceCustomInh: 'Parent folder rule inherited',
       ruleSourcePreset: 'Bound preset: ',
-      ruleSourcePresetInh: 'Inherited preset: ',
-      presetPlaceholderInherited: 'Inherited folder rule (choose a preset to override)',
-      presetPlaceholderInheritedPreset: 'Inherited preset (choose a preset to override)',
-      clearRule: 'Clear rule for this folder',
-      presetBind: 'Bind preset…',
-      presetCustom: 'Custom list',
-      copyPreset: 'Copy as new preset',
-      copiedPreset: 'Copied into a new preset; rename or edit it on the "Focused workspaces" main panel under Presets',
+      ruleSourcePresetInh: 'Inherited parent preset: ',
+      clearRule: 'Restore inherit / default',
+      defaultAllEnabled: 'Default (all enabled)',
+      inheritParent: 'Inherit parent folder rule',
+      presetBind: 'Bind preset',
+      presetFromCurrent: 'New preset from current list…',
       approxSave: 'Estimated saving',
-      groups: 'Scenario groups (bulk enable/disable for this workspace)',
+      groups: 'Groups',
       groupEnable: 'Enable group',
       groupDisable: 'Disable group',
       groupTriAll: 'All enabled',
       groupTriPartial: 'Partly enabled',
       groupTriNone: 'All disabled',
-      noGroups: 'No scenario groups yet. Create and organise them on the main "Focused workspaces" panel under Groups.',
-      editGroups: 'Manage groups',
-      ownershipInDiag: 'Details are a read-only preview. Claim or reassign ownership and links on the Diagnostics page.',
+      globalOffSuffix: 'item(s) disabled globally at source',
+      noGroups: 'No groups yet. Create and organise them on the main "Focused workspaces" panel under Groups.',
+      ownershipInDiag: 'Ownership and link corrections apply globally →',
       goDiagBtn: 'Open Diagnostics',
+      detachedToCustom: 'Converted to a custom rule (preset unchanged)',
+      rebindPreset: 'Rebind preset',
+      undo: 'Undo',
+      ruleRestored: 'Previous rule restored',
+      viewGroup: 'By group',
+      viewType: 'By type',
+      ungrouped: 'Ungrouped',
     
       kind: { bundle: 'Plugin', mcp: 'MCP', skill: 'Skill', builtin: 'Built-in', row: 'Plugin', item: 'Item' },
-      part: { plugins: 'Plugins', mcp: 'Standalone MCP servers', skills: 'Standalone skills', builtins: 'Built-in features & plugin rows', other: 'Other standalone items' },
+      part: { plugins: 'Plugins', mcp: 'Standalone MCP servers', skills: 'Standalone skills', builtins: 'Built-in features & plugin rows', other: 'Standalone items' },
       unit: { tools: 'tools', sections: 'sections', contexts: 'contexts', skills: 'skills', mcp: 'MCP' },
-      empty: { summary: 'No model-visible tools or prompt text currently', section: 'No matching objects in this section' },
-      search: { placeholder: 'Filter by name, package or description…' },
-      filter: { onlyDisabled: 'Only disabled here' },
-      switch: { label: 'Toggle workspace visibility for ', enabled: 'Enabled in this workspace', disabled: 'Disabled in this workspace (click to enable)' },
+      empty: { summary: 'No model-visible tools or prompt text currently', section: 'No matching objects in this section', group: 'This group has no members yet' },
+      search: { placeholder: 'Search plugins, skills, or descriptions…', clear: 'Clear search', noResults: 'No matching items' },
+      filter: { onlyDisabled: 'Only disabled or globally disabled', onlyDisabledDraft: 'Only disabled in draft' },
+      switch: {
+        label: 'Toggle workspace visibility for ', enabled: 'Enabled in this workspace', disabled: 'Disabled in this workspace (click to enable)',
+        resumeAfterGlobal: 'resumes once enabled globally', ruleKeptGlobalOff: 'Not disabled here; resumes automatically once enabled globally',
+      },
+      migration: {
+        mergedBody: 'Bundled plugin skills now switch with their plugin. Stale per-skill rule and group references were cleaned up.',
+        restoredBody: 'Bundled plugin skills now switch with their plugin. Previously singly-disabled skills from the following sources have re-enabled with their plugin: {names}',
+      },
       badge: { sourceOff: 'Disabled globally', missing: 'Not currently found' },
-      detail: { show: 'Details', hide: 'Hide', tools: 'Tools', sections: 'Prompt sections', contexts: 'Runtime contexts', skills: 'Linked skills', mcp: 'Linked MCP servers', skillDesc: 'Skill description' },
-      unlink: { mcp: 'Unlink from bundle and make a standalone MCP server' },
-      transfer: { label: 'Change ownership', placeholder: 'Reassign…', auto: 'Back to auto attribution', unassign: 'Mark unassigned', detailsToggle: 'Reassign individual items…' },
-      standalone: { remove: 'Unmark standalone', removeHint: 'Remove standalone status and strip its disabled references (no ghost blocking)' },
-      policyDetourHint: 'Changing a switch snapshots the full effective list into a custom rule for this folder; the original preset or parent rule is left untouched.',
+      detail: { show: 'Details', hide: 'Hide', expandSkills: 'Show bundled skills', tools: 'Linked tools', sections: 'Prompt sections', contexts: 'Runtime contexts', skills: 'Bundled skills (follow package switch)', mcp: 'Linked MCP servers', skillDesc: 'Skill description' },
+      standalone: { remove: 'Unmark standalone item', removeHint: 'Remove standalone status and strip its standalone disabled references' },
+      policyDetourHint: 'Changing a switch or group snapshots the current effective list into a custom rule for this folder; the original preset or parent rule is left untouched.',
     
       presets: {
-        title: 'Preset library',
-        newDefaultName: 'New preset',
-        create: 'New blank preset',
-        selectHint: 'Select a preset on the left or create a new one',
+        title: 'Presets',
+        subtitle: 'Reusable block lists shared across folders (distinct from host Agent presets).',
+        create: 'New preset',
+        createTitle: 'New preset',
+        createConfirm: 'Create preset',
+        selectHintLeft: 'No presets yet. Click "New preset" above to create one.',
+        selectHintRight: 'Select a preset on the left to edit it, or click "New preset".',
         boundDirs: 'Bound directories',
-        keepCustom: 'Unbind as custom, keep list',
+        keepCustom: 'Unbind (keep list as custom rule)',
         noneBound: 'No directories bound to this preset',
-        editHint: 'Editing happens in a local draft. Click Save preset to apply once to all bound directories.',
-        dirty: 'Draft has unsaved changes',
+        editHint: 'Name and switches share one local draft; click Save preset to apply once to bound directories.',
+        dirty: 'Unsaved changes',
         saveDraft: 'Save preset',
         discard: 'Discard changes',
         nameLabel: 'Preset name',
@@ -1283,37 +1610,54 @@ window.__ModuleLoader__.load({
         copySuffix: 'copy',
         delete: 'Delete preset',
         deleteConfirmTitle: 'Delete this preset?',
-        deleteConfirmBody: 'Bound directories will keep their current list as custom rules so nothing gets unexpectedly unblocked. Continue?',
+        deleteConfirmBody: 'Bound directories keep their current list as custom rules so nothing gets unexpectedly unblocked.',
         confirmDelete: 'Delete',
-        cancel: 'Cancel',
         bindPlaceholder: 'Choose workspace or folder…',
         bindAction: 'Bind',
-        liveBanner: 'Editing global preset',
-        syncCount: 'bound directories',
+        liveBanner: 'Editing preset',
+        directBound: 'directly bound folders',
+        inheritedBound: 'rule folders affected in total (including inherited)',
         savedPreset: 'Preset saved and synced to bound directories',
+        sourceLabel: 'Initial content',
+        sourceBlank: 'Blank preset',
+        sourceCopy: 'Copy an existing preset',
+        sourceCurrent: 'Current workspace list',
+        duplicateHint: 'A preset with this name exists; it will be saved as "{name}"',
+        nameRequired: 'Enter a name',
+        namePlaceholder: 'e.g. Frontend debugging',
+        bindOverwriteTitle: 'Switch to this preset?',
+        bindOverwriteBody: 'This folder has a non-empty custom disabled list. Switching replaces it with the preset list.',
+        unbind: 'Unbind',
       },
     
       groupsPage: {
-        title: 'Scenario group definitions',
-        newDefaultName: 'Scenario group',
-        newName: 'New group name',
-        create: 'Create group',
-        members: 'Group members',
-        pool: 'Ungrouped object pool',
-        poolHint: 'Drag objects from the pool onto a group or drop them on a group row on the left. Use the "Move to…" dropdown for keyboard control.',
-        moveTo: 'Move to…',
-        ungrouped: 'Remove from group',
+        title: 'Groups',
+        subtitle: 'Organise group membership and order here; enable/disable switches live in each workspace\'s Focus rules dialog.',
+        create: 'New group',
+        createTitle: 'New group',
+        renameTitle: 'Rename group',
+        renameAction: 'Rename',
+        nameLabel: 'Group name',
+        namePlaceholder: 'e.g. Frontend debugging',
         delete: 'Delete group',
         deleteConfirmTitle: 'Delete this group?',
-        deleteConfirmBody: 'Only removes the group definition and member links. Workspace switches and disabled lists stay unchanged.',
+        deleteConfirmBody: 'Only removes the group definition and member links; workspace switches stay unchanged. Members in group:',
         confirmDelete: 'Delete group',
-        noGroupSelected: 'Select a group on the left or create a new one',
-        dragGroupReorder: 'Drag group rows to reorder; drop objects onto a group row to assign them.',
-        dragTip: 'Drag to group',
+        pool: 'Ungrouped',
+        poolHint: 'Drop items here to remove them from groups, or use each row\'s Move to menu.',
+        moveTo: 'Move to…',
+        moveUp: 'Move up',
+        moveDown: 'Move down',
+        moreActions: 'More actions',
+        showAll: 'Show all',
+        showMore: 'Show more',
+        dragTip: 'Drag onto a group or the Ungrouped panel',
+        dragGroupTip: 'Drag to reorder groups',
       },
     
       diag: {
-        title: 'Diagnostics & attribution',
+        title: 'Diagnostics',
+        globalScopeHint: 'Here you adjust global ownership (how switches are organised). Workspace enable/disable states are unchanged, and unassigned items stay enabled by default.',
         liveTitle: 'Active session matches',
         colSession: 'Session',
         colCwd: 'Live directory',
@@ -1321,14 +1665,42 @@ window.__ModuleLoader__.load({
         colCounts: 'Narrowing',
         emptySessions: 'No bound live sessions recorded yet',
         unassignedTitle: 'Unassigned context items',
-        unassignedHint: 'Tools, sections or contexts that could not be matched to a plugin or built-in module stay enabled. Claim them into an object (ownership only) or mark as standalone to switch them per workspace.',
-        makeStandalone: 'Make standalone',
-        chooseOwner: 'Choose owner object…',
+        unassignedTools: 'Unassigned tools',
+        unassignedSections: 'Unassigned prompt sections',
+        unassignedContexts: 'Unassigned contexts',
+        unassignedHint: 'These items did not match a unique source. Assign them to a plugin or built-in module (organisation only), or make them standalone items switchable per workspace.',
+        makeStandalone: 'Make standalone item',
+        chooseOwner: 'Choose owner…',
+        ownerSearchPlaceholder: 'Search plugin or module…',
+        manualTitle: 'Manual ownership & standalone items',
+        manualHint: 'Review, change or undo manual ownership assignments and standalone items here.',
+        emptyManual: 'No manual ownership assignments or standalone items yet',
+        manualOwnerTag: 'Assigned',
+        forcedUnassigned: 'Force-unassigned',
+        missingLinkTarget: 'Target not found; choose auto link to clear',
+        manualStandaloneTag: 'Standalone',
+        restoreAuto: 'Restore auto ownership',
+        changeOwner: 'Change…',
+        batchSelectedPrefix: 'Selected ',
+        batchAssign: 'Assign selected to…',
+        batchStandalone: 'Make selected standalone',
+        batchClear: 'Clear selection',
+        batchSummaryPrefix: 'Batch finished: ',
+        batchSummaryOk: ' succeeded, ',
+        batchSummaryFail: ' failed',
+        charsUnit: 'chars',
+        reasonNote: 'Prefix overlaps several sources or was not matched automatically',
+        copyId: 'Copy session ID',
+        copiedId: 'Session ID copied',
+        missingRefs: 'Objects referenced by rules but currently missing (kept in config, never block others)',
+        inventoryWarn: 'Inventory warnings',
+        techTitle: 'Technical details & activity log',
         linksTitle: 'MCP & skill link correction',
-        linksHint: 'Review and undo any link here: choose Keep independent or Restore auto link. Old standalone disabled references are cleaned up automatically.',
+        linksHint: 'Correct which bundle an MCP server or skill follows. Bundled plugin skills switch with their package (you may relink them to a different bundle); only standalone skills can be marked unlinked and managed separately.',
         linkToBundle: 'Link to bundle',
         autoLink: 'Restore auto link',
-        independentOption: 'Keep independent',
+        independentOption: 'Do not link to a bundle (manage separately)',
+        independentOwnedHint: 'Owned by a plugin or module; switches with the package',
         linkMcpTitle: 'MCP server links',
         linkSkillTitle: 'Skill links (including bundle skills)',
         exportBackup: 'Download configuration backup',
@@ -1337,6 +1709,8 @@ window.__ModuleLoader__.load({
         logs: 'Recent warnings & errors',
         noLogs: 'No issues recorded',
         loadBackup: 'A corrupt config file was backed up before starting fresh',
+        showMore: 'Show more',
+        showAll: 'Show all',
       },
     };
     
@@ -1366,6 +1740,7 @@ window.__ModuleLoader__.load({
     .fw-close:hover { background: var(--dsw-alias-interactive-bg-hover); }
     
     .fw-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 22px 16px; display: flex; flex-direction: column; gap: 12px; }
+    .fw-body > * { flex-shrink: 0; }
     .fw-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 22px 14px; border-top: 1px solid var(--dsw-alias-border-l1); color: var(--dsw-alias-label-tertiary); font-size: 12px; }
     
     .fw-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); }
@@ -1374,7 +1749,7 @@ window.__ModuleLoader__.load({
     .fw-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); cursor: pointer; white-space: nowrap; transition: background 120ms ease, border-color 120ms ease; }
     .fw-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
     .fw-btn:disabled { opacity: 0.5; cursor: default; }
-    .fw-btn:focus-visible, .fw-tab:focus-visible, .fw-close:focus-visible, .fw-list-row[role='button']:focus-visible, .fw-list-btn:focus-visible, .fw-sec-head-btn:focus-visible, .fw-tri-btn:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); outline-offset: 2px; }
+    .fw-btn:focus-visible, .fw-tab:focus-visible, .fw-close:focus-visible, .fw-list-row[role='button']:focus-visible, .fw-list-btn:focus-visible, .fw-sec-head-btn:focus-visible, .fw-tri-btn:focus-visible, .fw-select-trigger:focus-visible, .fw-icon-btn:focus-visible, .fw-group-toggle:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); outline-offset: 2px; }
     .fw-list-btn { border-top: 0; border-left: 0; border-right: 0; background: transparent; font: inherit; color: inherit; text-align: left; width: 100%; }
     .fw-sec-head { cursor: default; }
     .fw-sec-head-btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: inherit; cursor: pointer; text-align: left; flex: 1; }
@@ -1386,10 +1761,96 @@ window.__ModuleLoader__.load({
     .fw-btn-sm { height: 25px; padding: 0 8px; font-size: 12px; }
     .fw-btn-ghost { border-color: transparent; background: transparent; color: var(--dsw-alias-link, var(--dsw-alias-label-secondary)); }
     .fw-btn-danger { color: var(--dsw-alias-state-error-primary); }
+    .fw-btn-danger-solid { background: var(--dsw-alias-state-error-primary); border-color: transparent; color: #fff; }
+    .fw-btn-danger-solid:hover:not(:disabled) { filter: brightness(1.08); background: var(--dsw-alias-state-error-primary); }
+    .fw-btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent); }
+    
+    .fw-input { width: auto; }
+    .fw-form-label { font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+    .fw-select-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; height: 30px; min-height: 30px; min-width: 160px; max-width: 100%; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); cursor: pointer; text-align: left; font: inherit; transition: background 120ms ease, border-color 120ms ease; }
+    .fw-select-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3, var(--dsw-alias-border-l2)); }
+    .fw-select-trigger:disabled { opacity: 0.5; cursor: default; }
+    .fw-select-trigger-sm { height: 26px; min-height: 26px; font-size: 12px; min-width: 120px; }
+    .fw-select-trigger-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .fw-select-chevron { flex: none; color: var(--dsw-alias-label-tertiary); }
+    .fw-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: 16px; line-height: 1; }
+    .fw-icon-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+    
+    .fw-dropdown-pop { box-sizing: border-box; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.5; font-family: inherit; display: flex; flex-direction: column; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-2); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,0.14)); overflow: hidden; animation: fw-fade 120ms ease-out; }
+    .fw-dropdown-pop *, .fw-toast { box-sizing: border-box; }
+    .fw-dropdown-pop button { font: inherit; }
+    .fw-dropdown-pop:focus { outline: none; }
+    .fw-dropdown-search { padding: 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); flex: none; }
+    .fw-dropdown-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px; }
+    .fw-dropdown-sep { height: 1px; background: var(--dsw-alias-border-l1); margin: 4px 6px; }
+    .fw-dropdown-group-label { padding: 6px 10px 3px; font-size: 11px; color: var(--dsw-alias-label-tertiary); font-weight: 500; }
+    .fw-dropdown-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 9px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); text-align: left; cursor: pointer; font: inherit; }
+    .fw-dropdown-item:disabled { opacity: 0.45; cursor: default; }
+    .fw-dropdown-item-active { background: var(--dsw-alias-interactive-bg-hover); }
+    .fw-dropdown-item-danger { color: var(--dsw-alias-state-error-primary); }
+    .fw-dropdown-item-check, .fw-select-check { flex: none; width: 14px; color: var(--dsw-alias-brand-primary); font-size: 12px; }
+    .fw-dropdown-item-text { min-width: 0; flex: 1; }
+    .fw-dropdown-item-label { font-size: 12px; overflow-wrap: anywhere; }
+    .fw-dropdown-item-hint { font-size: 11px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; margin-top: 1px; }
+    
+    .fw-seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); }
+    .fw-seg-btn { height: 24px; padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: 12px; }
+    .fw-seg-btn-active { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-weight: 500; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+    
+    .fw-switch[data-mixed='true'] { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l3)); }
+    .fw-switch[data-mixed='true'] .fw-thumb { transform: translateX(8px); }
+    
+    .fw-group-node { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-2); margin-bottom: 8px; overflow: hidden; }
+    .fw-group-node-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--dsw-alias-bg-layer-1); border-bottom: 1px solid var(--dsw-alias-border-l1); }
+    .fw-group-node-closed .fw-group-node-head { border-bottom-color: transparent; }
+    .fw-group-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 4px 4px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer; text-align: left; font: inherit; }
+    .fw-group-toggle:hover { background: var(--dsw-alias-interactive-bg-hover); }
+    .fw-group-body { padding: 4px 6px 6px; }
+    .fw-tree-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: var(--dsw-radius-sm); }
+    .fw-tree-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
+    .fw-drag-handle { cursor: grab; color: var(--dsw-alias-label-tertiary); user-select: none; padding: 0 2px; }
+    .fw-group-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(250px, 1fr); gap: 16px; align-items: start; }
+    .fw-ungrouped-drop { transition: outline-color 120ms ease, background 120ms ease; }
+    .fw-ungrouped-drop.fw-drag-over { outline: 2px dashed var(--dsw-alias-brand-primary); outline-offset: 2px; }
+    
+    .fw-toast-host { position: fixed; top: max(14px, var(--dsh-frame-chrome-top, 14px)); right: 20px; z-index: 3200; display: flex; flex-direction: column; gap: 8px; pointer-events: none; max-width: min(440px, calc(100vw - 40px)); }
+    .fw-toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: var(--dsw-radius-md); border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,0.14)); font-size: 12px; animation: fw-fade 140ms ease-out; }
+    .fw-toast-error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); }
+    .fw-toast-warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); }
+    .fw-toast-ok { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, var(--dsw-alias-brand-primary)) 40%, transparent); }
+    .fw-toast-text { flex: 1; line-height: 1.5; }
+    .fw-toast-action { border: 0; background: transparent; color: var(--dsw-alias-brand-primary); font-weight: 600; cursor: pointer; padding: 2px 6px; border-radius: var(--dsw-radius-sm); white-space: nowrap; }
+    .fw-toast-action:hover { background: var(--dsw-alias-interactive-bg-hover); }
+    .fw-toast-close { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer; padding: 0 2px; font-size: 14px; }
+    
+    .fw-skeleton-wrap { display: flex; flex-direction: column; gap: 12px; }
+    .fw-skeleton-bar { height: 16px; border-radius: var(--dsw-radius-sm); margin-bottom: 8px; background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-border-l1)); animation: fw-pulse 1.2s ease-in-out infinite; }
+    .fw-skeleton-bar:last-child { margin-bottom: 0; }
+    @keyframes fw-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .fw-skeleton-bar { animation: none; } }
     
     .fw-input, .fw-select { height: 30px; min-height: 30px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); outline: none; }
     .fw-input:focus, .fw-select:focus { border-color: var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); }
-    .fw-search { flex: 1; min-width: 140px; }
+    
+    /* Prominent list-attached search bars: magnifier icon, contrasting input fill, clear button, match count. */
+    .fw-search-bar { display: flex; align-items: center; gap: 10px; padding: 8px 10px; flex: none; }
+    .fw-search-bar-float { position: sticky; top: 0; z-index: 6; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-2); box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08); margin-bottom: 6px; }
+    .fw-search-bar-inline { border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); }
+    .fw-search-box { flex: 1; min-width: 100px; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 8px 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); }
+    .fw-search-box:focus-within { border-color: var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary) 15%, transparent); }
+    .fw-search-icon { flex: none; color: var(--dsw-alias-label-tertiary); }
+    .fw-search-input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--dsw-alias-label-primary); outline: none; font: inherit; font-size: 13px; }
+    .fw-search-clear { flex: none; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: 13px; line-height: 1; padding: 0; }
+    .fw-search-count { flex: none; font-size: 12px; white-space: nowrap; }
+    
+    .fw-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .fw-skill-list { display: flex; flex-direction: column; gap: 6px; }
+    .fw-skill-item { display: flex; flex-direction: column; gap: 2px; padding: 5px 8px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); }
+    .fw-skill-name { font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+    .fw-caret-btn { flex: none; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; cursor: pointer; margin-right: 2px; padding: 0; }
+    .fw-caret-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+    .fw-ungrouped-card { display: flex; flex-direction: column; height: calc(100vh - 205px); min-height: 360px; }
+    .fw-ungrouped-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px 8px; }
     
     .fw-switch { box-sizing: border-box; position: relative; flex: 0 0 auto; width: 36px; height: 20px; padding: 2px; border: 0; border-radius: 999px; background: var(--dsw-alias-border-l3); cursor: pointer; transition: background 120ms ease; }
     .fw-switch[aria-checked='true'] { background: var(--dsw-alias-brand-primary); }
@@ -1464,7 +1925,9 @@ window.__ModuleLoader__.load({
     
     @media (max-width: 860px) {
       .fw-split { grid-template-columns: 1fr; }
+      .fw-group-layout { grid-template-columns: 1fr; }
       .fw-item-detail { margin-left: 14px; }
+      .fw-ungrouped-card { height: auto; max-height: 560px; }
     }
     `;
     
@@ -1481,21 +1944,41 @@ window.__ModuleLoader__.load({
     
     const STORE_VERSION = 1;
     
+    /** User-supplied input failed validation (HTTP 400), distinct from unexpected runtime faults (500). */
+    function inputError(message) {
+      const err = new Error(message);
+      err.statusCode = 400;
+      return err;
+    }
+    
     /** Tools that must never be hidden by workspace rules. */
     const RESERVED_TOOLS = new Set(['run_code', 'focused_workspaces']);
+    
+    /** Shared prompt sections that must never be switched or blanked as a whole. */
+    const PROTECTED_SECTION_NAMES = new Set(['mcp-resource-servers']);
     
     /** Contexts whose required runtime facts DSH itself restores on admission. */
     const PROTECTED_CONTEXTS = new Set([
       'working-directory:current',
       'tool-exec-host:current',
       'subagent:identity',
-      'timeline:planning',
+      'timeline:state',
       'timeline:maintenance',
     ]);
+    
+    /** Required runtime contexts (including per-integration `<name>:cli`) are never filterable. */
+    function isProtectedContext(name) {
+      return PROTECTED_CONTEXTS.has(name) || (typeof name === 'string' && name.endsWith(':cli'));
+    }
     
     const TOP_ID_RE = /^(?:bundle|builtin|row|mcp|skill):.+$|^item:(?:tool|section|context):.+$/;
     const ITEM_ID_RE = /^item:(?:tool|section|context):.+$/;
     const OWNER_ID_RE = /^(?:bundle|builtin|row):.+$/;
+    const PROTECTED_ITEM_IDS = new Set(['item:section:mcp-resource-servers']);
+    
+    function isStorableTopId(value) {
+      return isTopId(value) && !PROTECTED_ITEM_IDS.has(value);
+    }
     
     function isTopId(value) {
       return typeof value === 'string' && TOP_ID_RE.test(value);
@@ -1596,7 +2079,7 @@ window.__ModuleLoader__.load({
           if (seen.has(id)) continue;
           seen.add(id);
           const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id;
-          out.presets.push({ id, name, disabledIds: uniqueSorted(entry.disabledIds, isTopId) });
+          out.presets.push({ id, name, disabledIds: uniqueSorted(entry.disabledIds, isStorableTopId) });
         }
       }
     
@@ -1610,7 +2093,7 @@ window.__ModuleLoader__.load({
               ? { kind: 'preset', presetId: entry.presetId }
               : { kind: 'custom', disabledIds: [] };
           } else if (entry.kind === 'custom') {
-            out.rules[key] = { kind: 'custom', disabledIds: uniqueSorted(entry.disabledIds, isTopId) };
+            out.rules[key] = { kind: 'custom', disabledIds: uniqueSorted(entry.disabledIds, isStorableTopId) };
           }
           // Unrecognised shapes are skipped rather than guessed into a rule.
         }
@@ -1624,7 +2107,7 @@ window.__ModuleLoader__.load({
           const id = entry.id.trim();
           if (seen.has(id)) return;
           seen.add(id);
-          const memberIds = uniqueSorted(entry.memberIds, isTopId).filter((member) => {
+          const memberIds = uniqueSorted(entry.memberIds, isStorableTopId).filter((member) => {
             // Single custom-group membership per top object (first group wins on read).
             if (memberOwner.has(member)) return false;
             memberOwner.add(member);
@@ -1637,7 +2120,7 @@ window.__ModuleLoader__.load({
         out.groups.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
       }
     
-      out.standaloneItems = uniqueSorted(raw.standaloneItems, isItemId);
+      out.standaloneItems = uniqueSorted(raw.standaloneItems, isItemId).filter((id) => !PROTECTED_ITEM_IDS.has(id));
     
       if (raw.assignments && typeof raw.assignments === 'object' && !Array.isArray(raw.assignments)) {
         for (const [key, value] of Object.entries(raw.assignments)) {
@@ -1717,8 +2200,8 @@ window.__ModuleLoader__.load({
         topIds.push(id);
         chars += Number(obj.chars ?? 0) || 0;
         for (const name of obj.tools ?? []) if (!RESERVED_TOOLS.has(name)) tools.add(name);
-        for (const name of obj.sections ?? []) sections.add(name);
-        for (const name of obj.contexts ?? []) if (!PROTECTED_CONTEXTS.has(name)) contexts.add(name);
+        for (const name of obj.sections ?? []) if (!PROTECTED_SECTION_NAMES.has(name)) sections.add(name);
+        for (const name of obj.contexts ?? []) if (!isProtectedContext(name)) contexts.add(name);
         for (const name of obj.skills ?? []) skills.add(name);
         for (const name of obj.mcpServers ?? []) mcpServers.add(name);
       }
@@ -1765,13 +2248,13 @@ window.__ModuleLoader__.load({
     
     function requireDir(dir) {
       const key = normaliseDir(dir);
-      if (!key) throw new Error('目录路径不能为空');
+      if (!key) throw inputError('目录路径不能为空');
       return key;
     }
     
     function requireText(text, label) {
       const value = typeof text === 'string' ? text.trim() : '';
-      if (!value) throw new Error(`${label}不能为空`);
+      if (!value) throw inputError(`${label}不能为空`);
       return value;
     }
     
@@ -1806,7 +2289,7 @@ window.__ModuleLoader__.load({
     
     function setRulePreset(store, dir, presetId) {
       const key = requireDir(dir);
-      if (!store.presets.some((p) => p.id === presetId)) throw new Error(`预设不存在：${presetId}`);
+      if (!store.presets.some((p) => p.id === presetId)) throw inputError(`预设不存在：${presetId}`);
       const draft = cloneStore(store);
       draft.rules[key] = { kind: 'preset', presetId };
       return commit(draft);
@@ -1815,7 +2298,7 @@ window.__ModuleLoader__.load({
     function setCustomRule(store, dir, disabledIds) {
       const key = requireDir(dir);
       const draft = cloneStore(store);
-      draft.rules[key] = { kind: 'custom', disabledIds: uniqueSorted(disabledIds, isTopId) };
+      draft.rules[key] = { kind: 'custom', disabledIds: uniqueSorted(disabledIds, isStorableTopId) };
       return commit(draft);
     }
     
@@ -1829,12 +2312,12 @@ window.__ModuleLoader__.load({
       const current = new Set(resolveDirPolicy(store, key).disabledIds);
       mutate(current);
       const draft = cloneStore(store);
-      draft.rules[key] = { kind: 'custom', disabledIds: uniqueSorted([...current], isTopId) };
+      draft.rules[key] = { kind: 'custom', disabledIds: uniqueSorted([...current], isStorableTopId) };
       return commit(draft);
     }
     
     function toggleTopObject(store, dir, topId, enabled) {
-      if (!isTopId(topId)) throw new Error(`非法顶层对象 id：${topId}`);
+      if (!isTopId(topId)) throw inputError(`非法顶层对象 id：${topId}`);
       return mutateRuleDisabled(store, dir, (set) => {
         if (enabled) set.delete(topId);
         else set.add(topId);
@@ -1880,7 +2363,7 @@ window.__ModuleLoader__.load({
     
     function renamePreset(store, presetId, name) {
       const cleanName = requireText(name, '预设名称');
-      if (!store.presets.some((p) => p.id === presetId)) throw new Error('预设不存在');
+      if (!store.presets.some((p) => p.id === presetId)) throw inputError('预设不存在');
       const draft = cloneStore(store);
       const target = draft.presets.find((p) => p.id === presetId);
       target.name = uniquePresetName(draft.presets.filter((p) => p.id !== presetId), cleanName);
@@ -1888,16 +2371,27 @@ window.__ModuleLoader__.load({
     }
     
     function updatePresetDisabled(store, presetId, disabledIds) {
-      if (!store.presets.some((p) => p.id === presetId)) throw new Error('预设不存在');
+      if (!store.presets.some((p) => p.id === presetId)) throw inputError('预设不存在');
       const draft = cloneStore(store);
       const target = draft.presets.find((p) => p.id === presetId);
-      target.disabledIds = uniqueSorted(disabledIds, isTopId);
+      target.disabledIds = uniqueSorted(disabledIds, isStorableTopId);
+      return commit(draft);
+    }
+    
+    /** Update preset name and disabled list in a single draft commit. */
+    function updatePreset(store, presetId, { name, disabledIds }) {
+      if (!store.presets.some((p) => p.id === presetId)) throw inputError('预设不存在');
+      const cleanName = requireText(name, '预设名称');
+      const draft = cloneStore(store);
+      const target = draft.presets.find((p) => p.id === presetId);
+      target.name = uniquePresetName(draft.presets.filter((p) => p.id !== presetId), cleanName);
+      target.disabledIds = uniqueSorted(disabledIds, isStorableTopId);
       return commit(draft);
     }
     
     function copyPreset(store, presetId, newName) {
       const source = store.presets.find((p) => p.id === presetId);
-      if (!source) throw new Error('预设不存在');
+      if (!source) throw inputError('预设不存在');
       return createPreset(store, { name: newName ?? `${source.name} 副本`, disabledIds: source.disabledIds });
     }
     
@@ -1909,7 +2403,7 @@ window.__ModuleLoader__.load({
     
     function deletePreset(store, presetId) {
       const preset = store.presets.find((p) => p.id === presetId);
-      if (!preset) throw new Error('预设不存在');
+      if (!preset) throw inputError('预设不存在');
       const draft = cloneStore(store);
       const affectedDirs = [];
       for (const [key, rule] of Object.entries(draft.rules)) {
@@ -1945,7 +2439,7 @@ window.__ModuleLoader__.load({
     
     function renameGroup(store, groupId, name) {
       const cleanName = requireText(name, '分组名称');
-      if (!store.groups.some((g) => g.id === groupId)) throw new Error('分组不存在');
+      if (!store.groups.some((g) => g.id === groupId)) throw inputError('分组不存在');
       const draft = cloneStore(store);
       const target = draft.groups.find((g) => g.id === groupId);
       target.name = uniqueGroupName(draft.groups.filter((g) => g.id !== groupId), cleanName);
@@ -1970,8 +2464,8 @@ window.__ModuleLoader__.load({
     
     /** Move a top object into a group (or pool when groupId is null); removes from its previous group. */
     function moveMemberToGroup(store, memberId, groupId = null, index) {
-      if (!isTopId(memberId)) throw new Error(`非法顶层对象 id：${memberId}`);
-      if (groupId !== null && !store.groups.some((g) => g.id === groupId)) throw new Error('目标分组不存在');
+      if (!isTopId(memberId)) throw inputError(`非法顶层对象 id：${memberId}`);
+      if (groupId !== null && !store.groups.some((g) => g.id === groupId)) throw inputError('目标分组不存在');
       const draft = cloneStore(store);
       for (const group of draft.groups) {
         group.memberIds = group.memberIds.filter((id) => id !== memberId);
@@ -1987,7 +2481,8 @@ window.__ModuleLoader__.load({
     // --- Standalone items, ownership assignments and links ---
     
     function setStandaloneItem(store, itemId, standalone) {
-      if (!isItemId(itemId)) throw new Error(`非法上下文项 id：${itemId}`);
+      if (!isItemId(itemId)) throw inputError(`非法上下文项 id：${itemId}`);
+      if (standalone && PROTECTED_ITEM_IDS.has(itemId)) throw inputError('受保护的共享提示词段不能单独成项');
       const draft = cloneStore(store);
       if (standalone) {
         if (!draft.standaloneItems.includes(itemId)) draft.standaloneItems = uniqueSorted([...draft.standaloneItems, itemId], isItemId);
@@ -2006,9 +2501,9 @@ window.__ModuleLoader__.load({
      * strips top-level references so no hidden disabled id survives.
      */
     function assignItem(store, itemId, target) {
-      if (!isItemId(itemId)) throw new Error(`非法上下文项 id：${itemId}`);
+      if (!isItemId(itemId)) throw inputError(`非法上下文项 id：${itemId}`);
       if (target !== null && target !== 'none' && !isOwnerTopId(target)) {
-        throw new Error('归属目标必须是插件、内置能力模块或插件行 id');
+        throw inputError('归属目标必须是插件、内置能力模块或插件行 id');
       }
       const draft = cloneStore(store);
       const wasStandalone = draft.standaloneItems.includes(itemId);
@@ -2021,9 +2516,9 @@ window.__ModuleLoader__.load({
     
     /** key: 'mcp:<server>' or 'skill:<name>'; value: 'bundle:<pkg>', 'independent', or null (auto). */
     function setLink(store, key, value) {
-      if (!/^(mcp|skill):.+$/.test(String(key ?? ''))) throw new Error(`非法关联键：${key}`);
+      if (!/^(mcp|skill):.+$/.test(String(key ?? ''))) throw inputError(`非法关联键：${key}`);
       if (value !== null && value !== 'independent' && !(typeof value === 'string' && value.startsWith('bundle:'))) {
-        throw new Error('关联目标必须是某个插件包或 independent');
+        throw inputError('关联目标必须是某个插件包或 independent');
       }
       const draft = cloneStore(store);
       if (value === null) delete draft.links[key];
@@ -2043,12 +2538,73 @@ window.__ModuleLoader__.load({
       return commit(draft);
     }
     
-    Object.assign(exports, { STORE_VERSION, RESERVED_TOOLS, PROTECTED_CONTEXTS, isTopId, isItemId, isOwnerTopId, itemIdOf, parseItemId, normaliseDir, isAncestorDir, pickDir, emptyStore, normaliseStore, resolveDirPolicy, expandDisabled, setRulePreset, setCustomRule, mutateRuleDisabled, toggleTopObject, setGroupMembersEnabled, clearDirRule, createPreset, renamePreset, updatePresetDisabled, copyPreset, copyDirAsPreset, deletePreset, createGroup, renameGroup, deleteGroup, reorderGroups, moveMemberToGroup, setStandaloneItem, assignItem, setLink, setAgentToolSetting });
+    /**
+     * One-shot Host-side migration once skills are folded into their owner bundles:
+     * strips legacy `skill:<name>` references (now hidden inside the bundle) from
+     * disabledIds and group memberIds, and drops `independent` links on bundled skills.
+     * Pure and idempotent: returns `changed: false` without touching revision once clean.
+     */
+    function reconcileSkillOwnership(store, plan) {
+      const ownerById = new Map();
+      for (const obj of plan?.objects ?? []) {
+        if (isOwnerTopId(obj.id)) ownerById.set(obj.id, obj);
+      }
+      const skillToOwner = new Map();
+      // Prefer intended ownership (computed ignoring `independent` links) so legacy independent links cannot self-lock migration.
+      for (const [name, ownerId] of Object.entries(plan?.skillOwnerByName ?? {})) {
+        if (ownerId && ownerById.has(ownerId)) skillToOwner.set(`skill:${name}`, ownerById.get(ownerId));
+      }
+      for (const obj of ownerById.values()) {
+        for (const name of obj.skills ?? []) {
+          const key = `skill:${name}`;
+          if (!skillToOwner.has(key)) skillToOwner.set(key, obj);
+        }
+      }
+      if (skillToOwner.size === 0) return { store, changed: false, result: null };
+    
+      const candidateIds = new Set(skillToOwner.keys());
+      const foundIds = new Set();
+      const scanRefs = (list) => {
+        for (const id of list ?? []) if (candidateIds.has(id)) foundIds.add(id);
+      };
+      for (const rule of Object.values(store.rules ?? {})) if (rule.kind === 'custom') scanRefs(rule.disabledIds);
+      for (const preset of store.presets ?? []) scanRefs(preset.disabledIds);
+      for (const group of store.groups ?? []) scanRefs(group.memberIds);
+      for (const [key, value] of Object.entries(store.links ?? {})) {
+        if (value === 'independent' && candidateIds.has(key)) foundIds.add(key);
+      }
+      if (foundIds.size === 0) return { store, changed: false, result: null };
+    
+      // Bundles that release previously singly-disabled skills (bundle itself stays enabled in that list).
+      const restored = new Set();
+      const scanRestored = (ids) => {
+        const set = new Set(ids ?? []);
+        for (const id of set) {
+          if (!foundIds.has(id)) continue;
+          const owner = skillToOwner.get(id);
+          if (owner && !set.has(owner.id)) restored.add(owner.title || owner.subtitle || owner.id);
+        }
+      };
+      for (const rule of Object.values(store.rules ?? {})) if (rule.kind === 'custom') scanRestored(rule.disabledIds);
+      for (const preset of store.presets ?? []) scanRestored(preset.disabledIds);
+    
+      const draft = cloneStore(store);
+      stripTopIdInPlace(draft, foundIds);
+      for (const key of Object.keys(draft.links)) {
+        if (foundIds.has(key) && draft.links[key] === 'independent') delete draft.links[key];
+      }
+      return {
+        store: commit(draft),
+        changed: true,
+        result: { removedCount: foundIds.size, restoredOwners: [...restored].sort((a, b) => a.localeCompare(b)) },
+      };
+    }
+    
+    Object.assign(exports, { STORE_VERSION, RESERVED_TOOLS, PROTECTED_SECTION_NAMES, PROTECTED_CONTEXTS, isProtectedContext, isTopId, isItemId, isOwnerTopId, itemIdOf, parseItemId, normaliseDir, isAncestorDir, pickDir, emptyStore, normaliseStore, resolveDirPolicy, expandDisabled, setRulePreset, setCustomRule, mutateRuleDisabled, toggleTopObject, setGroupMembersEnabled, clearDirRule, uniquePresetName, createPreset, renamePreset, updatePresetDisabled, updatePreset, copyPreset, copyDirAsPreset, deletePreset, createGroup, uniqueGroupName, renameGroup, deleteGroup, reorderGroups, moveMemberToGroup, setStandaloneItem, assignItem, setLink, setAgentToolSetting, reconcileSkillOwnership });
     };
     __modules["src/client/object-editor.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Switch, Section, Badge } = require("src/client/common.js");
-    const { itemIdOf } = require("lib/policy.mjs");
+    const { h, Switch, Section, Badge, SearchBar, SkillItemsList } = require("src/client/common.js");
     
     function countSummary(obj, t) {
       const parts = [];
@@ -2070,165 +2626,1014 @@ window.__ModuleLoader__.load({
       );
     }
     
-    function TransferRow({ kind, name, onAssign, t }) {
-      const itemId = itemIdOf(kind, name);
-      const owners = onAssign.owners ?? [];
-      return h('div', { className: 'fw-row-inline', style: { justifyContent: 'space-between', padding: '2px 0' } },
-        h('span', { className: 'fw-mono' }, name),
-        h('select', {
-          className: 'fw-select',
-          style: { height: 24, minHeight: 24, fontSize: 11, maxWidth: 240 },
-          value: '',
-          'aria-label': `${t('transfer.label')} ${name}`,
-          onChange: (e) => {
-            const v = e.target.value;
-            if (v === '') return;
-            onAssign(itemId, v === '__auto__' ? null : v === '__none__' ? 'none' : v);
-          },
-        },
-          h('option', { value: '' }, t('transfer.placeholder')),
-          h('option', { value: '__auto__' }, t('transfer.auto')),
-          h('option', { value: '__none__' }, t('transfer.unassign')),
-          owners.map((o) => h('option', { key: o.id, value: o.id }, `${t(`kind.${o.kind}`)} · ${o.title}`)),
-        ),
-      );
-    }
-    
-    /**
-     * Top-object list shared by workspace modal (live switches, strictly read-only details)
-     * and preset draft editor (draft switches, strictly draft-local switches).
-     */
-    function ObjectEditor({
-      data, disabledIds, onToggleObject, onAssignItem, onStandalone, onUnlink, t, showToolTransfer = false, allowUnlink = false,
-    }) {
-      const [query, setQuery] = React.useState('');
-      const [onlyOff, setOnlyOff] = React.useState(false);
-      const [expandedId, setExpandedId] = React.useState(null);
-      const [builtinsOpen, setBuiltinsOpen] = React.useState(false);
-      const disabled = new Set(disabledIds ?? []);
-      const allObjects = data?.plan?.objects ?? [];
-      const owners = allObjects.filter((o) => /^(bundle|builtin|row):/.test(o.id) && !o.missing);
-      const ownerPicker = { owners };
-    
-      const matches = (obj) => {
-        if (onlyOff && !disabled.has(obj.id)) return false;
-        if (!query.trim()) return true;
-        const q = query.trim().toLowerCase();
-        return [obj.title, obj.subtitle, obj.id, obj.skillMeta?.description ?? ''].some((s) => String(s).toLowerCase().includes(q));
-      };
-    
-      const partitions = [
-        { key: 'plugin', title: t('part.plugins'), items: allObjects.filter((o) => o.category === 'plugin'), open: true },
-        { key: 'mcp', title: t('part.mcp'), items: allObjects.filter((o) => o.category === 'mcp'), open: true },
-        { key: 'skill', title: t('part.skills'), items: allObjects.filter((o) => o.category === 'skill'), open: true },
-        { key: 'builtin', title: t('part.builtins'), items: allObjects.filter((o) => o.category === 'builtin'), controlledOpen: builtinsOpen, setOpen: setBuiltinsOpen },
-        { key: 'other', title: t('part.other'), items: allObjects.filter((o) => o.category === 'other'), open: false },
-      ];
-    
-      const renderRow = (obj) => {
-        const isDisabledHere = disabled.has(obj.id);
-        const switchChecked = !isDisabledHere && obj.globalEnabled !== false;
-        const isExpanded = expandedId === obj.id;
-        const approxTokens = obj.chars > 0 ? Math.round(obj.chars / 4) : 0;
-    
-        return h('div', { key: obj.id, className: `fw-item${switchChecked ? '' : ' fw-item-off'}` },
-          h('div', { className: 'fw-item-main' },
-            Switch({
-              checked: switchChecked,
-              disabled: obj.globalEnabled === false,
-              label: `${t('switch.label')}${obj.title}`,
-              title: obj.globalNote || (switchChecked ? t('switch.enabled') : t('switch.disabled')),
-              onChange: (next) => onToggleObject(obj.id, next),
-            }),
-            h('div', { className: 'fw-item-text' },
-              h('div', { className: 'fw-item-title' },
-                obj.title,
-                obj.kind !== 'bundle' ? h('span', { className: 'fw-badge fw-badge-muted', style: { marginLeft: 6 } }, t(`kind.${obj.kind}`)) : null,
-                obj.globalEnabled === false ? h('span', { className: 'fw-badge fw-badge-warn', style: { marginLeft: 6 } }, t('badge.sourceOff')) : null,
-                obj.missing ? h('span', { className: 'fw-badge fw-badge-warn', style: { marginLeft: 6 } }, t('badge.missing')) : null,
-              ),
-              h('div', { className: 'fw-item-sub' },
-                countSummary(obj, t),
-                approxTokens ? ` · ≈ ${approxTokens} tokens` : '',
-              ),
-            ),
-            h('div', { className: 'fw-item-right' },
-              allowUnlink && obj.category === 'other' && onStandalone ? h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-ghost', onClick: () => onStandalone(obj.id, false), title: t('standalone.removeHint') }, t('standalone.remove')) : null,
-              h('button', { type: 'button', className: 'fw-btn fw-btn-sm', 'aria-expanded': isExpanded ? 'true' : 'false', onClick: () => setExpandedId(isExpanded ? null : obj.id) }, isExpanded ? t('detail.hide') : t('detail.show')),
-            ),
-          ),
-          isExpanded ? renderDetail(obj, { onAssignItem, onUnlink, allowUnlink, ownerPicker, showToolTransfer, t }) : null,
-        );
-      };
-    
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-        h('div', { className: 'fw-row-inline' },
-          h('input', { className: 'fw-input fw-search', placeholder: t('search.placeholder'), value: query, onChange: (e) => setQuery(e.target.value), 'aria-label': t('search.placeholder') }),
-          h('label', { className: 'fw-row-inline', style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer' } },
-            h('input', { type: 'checkbox', checked: onlyOff, onChange: (e) => setOnlyOff(e.target.checked) }),
-            t('filter.onlyDisabled'),
-          ),
-        ),
-        partitions.map((part) => {
-          const items = part.items.filter(matches);
-          if (part.key === 'other' && items.length === 0) return null;
-          return h(Section, {
-            key: part.key,
-            title: part.title,
-            count: `${items.length}/${part.items.length}`,
-            defaultOpen: part.open,
-            open: part.controlledOpen !== undefined ? part.controlledOpen : undefined,
-            onToggle: part.setOpen ? (next) => part.setOpen(next) : undefined,
-          }, items.length ? items.map(renderRow) : h('div', { className: 'fw-muted', style: { padding: '4px 10px' } }, t('empty.section')));
-        }),
-      );
-    }
-    
-    function renderDetail(obj, { onAssignItem, onUnlink, allowUnlink, ownerPicker, showToolTransfer, t }) {
+    function ObjectDetail({ obj, t, query = '' }) {
       const blocks = [];
       const addBlock = (label, names, kind) => {
         if (!names?.length) return;
         blocks.push(h('div', { key: `${kind}-block` },
           h('div', { className: 'fw-muted', style: { marginBottom: 4 } }, `${label} (${names.length})`),
           h(ChipList, { items: names }),
-          onAssignItem && showToolTransfer && kind !== 'skill' && kind !== 'mcp' ? h('details', { style: { marginTop: 4 } },
-            h('summary', { className: 'fw-muted', style: { cursor: 'pointer', fontSize: 12 } }, t('transfer.detailsToggle')),
-            h('div', { style: { marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2 } },
-              names.map((n) => h(TransferRow, { key: n, kind, name: n, onAssign: (id, target) => onAssignItem({ itemId: id, target }), t })),
-            ),
-          ) : null,
         ));
       };
-    
       addBlock(t('detail.tools'), obj.tools, 'tool');
       addBlock(t('detail.sections'), obj.sections, 'section');
       addBlock(t('detail.contexts'), obj.contexts, 'context');
-      addBlock(t('detail.skills'), obj.skills, 'skill');
+      if (obj.skillItems?.length) {
+        blocks.push(h('div', { key: 'skill-items-block' },
+          h('div', { className: 'fw-muted', style: { marginBottom: 4 } }, `${t('detail.skills')} (${obj.skillItems.length})`),
+          h(SkillItemsList, { items: obj.skillItems, query, t }),
+        ));
+      } else {
+        addBlock(t('detail.skills'), obj.skills, 'skill');
+      }
     
       if (obj.mcpServers?.length || obj.kind === 'mcp') {
         blocks.push(h('div', { key: 'mcp-block' },
           h('div', { className: 'fw-muted', style: { marginBottom: 4 } }, `${t('detail.mcp')} (${obj.mcpServers?.length ?? 0})`),
-          obj.mcpServers?.length ? h('div', { className: 'fw-mini-list' },
-            obj.mcpServers.map((srv) => h('span', { key: srv, className: 'fw-chip' },
-              srv,
-              allowUnlink && obj.kind === 'bundle' && onUnlink ? h('button', {
-                type: 'button', style: { border: 0, background: 'none', cursor: 'pointer', padding: '0 2px', color: 'inherit', font: 'inherit' },
-                title: t('unlink.mcp'), 'aria-label': `${t('unlink.mcp')} ${srv}`, onClick: () => onUnlink(`mcp:${srv}`, 'independent'),
-              }, '×') : null,
-            )),
-          ) : h('span', { className: 'fw-muted' }, '—'),
+          h(ChipList, { items: obj.mcpServers }),
         ));
       }
-    
       if (obj.globalNote) blocks.push(h('div', { key: 'note', className: 'fw-warn-text' }, obj.globalNote));
       if (obj.skillMeta?.description) {
         blocks.push(h('div', { key: 'desc' }, h('span', { className: 'fw-muted' }, `${t('detail.skillDesc')}：`), obj.skillMeta.description));
       }
-    
       return h('div', { className: 'fw-item-detail' }, blocks.length ? blocks : h('div', { className: 'fw-muted' }, t('empty.summary')));
     }
     
-    Object.assign(exports, { countSummary, ChipList, ObjectEditor });
+    function ObjectRow({ obj, disabledHere, onToggle, groupTag, t, query = '', lockGlobalOff = true }) {
+      const [manualExpanded, setManualExpanded] = React.useState(null);
+      const q = query.trim().toLowerCase();
+      const skillHit = Boolean(q) && (obj.skillItems ?? []).some((it) =>
+        it.name.toLowerCase().includes(q) || String(it.description ?? '').toLowerCase().includes(q));
+      const expanded = manualExpanded === null ? skillHit : manualExpanded;
+      // Live mode mirrors effective state; draft mode edits the draft disabledIds list directly so global-off items can be removed.
+      const switchChecked = lockGlobalOff ? (obj.globalEnabled !== false && !disabledHere) : !disabledHere;
+      const approxTokens = obj.chars > 0 ? Math.round(obj.chars / 4) : 0;
+      const globalOffHint = lockGlobalOff && obj.globalEnabled === false
+        ? (!disabledHere ? t('switch.ruleKeptGlobalOff') : (obj.globalNote || t('badge.sourceOff')))
+        : '';
+    
+      return h('div', { className: `fw-item${switchChecked ? '' : ' fw-item-off'}`, 'data-object-id': obj.id },
+        h('div', { className: 'fw-item-main' },
+          h(Switch, {
+            checked: switchChecked,
+            disabled: lockGlobalOff && obj.globalEnabled === false,
+            label: `${t('switch.label')}${obj.title}`,
+            title: globalOffHint || (switchChecked ? t('switch.enabled') : t('switch.disabled')),
+            onChange: (next) => onToggle(obj.id, next),
+          }),
+          h('div', { className: 'fw-item-text' },
+            h('div', { className: 'fw-item-title' },
+              obj.title,
+              obj.kind !== 'bundle' ? h(Badge, { tone: 'muted', style: { marginLeft: 6 } }, t(`kind.${obj.kind}`)) : null,
+              groupTag ? h(Badge, { tone: 'muted', title: groupTag }, groupTag) : null,
+              obj.globalEnabled === false ? h(Badge, { tone: 'warn', title: globalOffHint || obj.globalNote }, t('badge.sourceOff')) : null,
+              obj.missing ? h(Badge, { tone: 'warn' }, t('badge.missing')) : null,
+            ),
+            h('div', { className: 'fw-item-sub' },
+              countSummary(obj, t),
+              approxTokens ? ` · ≈ ${approxTokens} tokens` : '',
+              lockGlobalOff && obj.globalEnabled === false && !disabledHere ? ` · ${t('switch.resumeAfterGlobal')}` : '',
+            ),
+          ),
+          h('div', { className: 'fw-item-right' },
+            h('button', {
+              type: 'button', className: 'fw-btn fw-btn-sm', 'aria-expanded': expanded ? 'true' : 'false',
+              onClick: () => setManualExpanded(!expanded),
+            }, expanded ? t('detail.hide') : t('detail.show')),
+          ),
+        ),
+        expanded ? h(ObjectDetail, { obj, t, query: skillHit ? q : '' }) : null,
+      );
+    }
+    
+    /**
+     * Shared switch tree/list used by WorkspaceModal (live switches, group batch) and PresetEditor (draft switches).
+     * In group view, group headers separate expand/collapse (left button) from tri-state switch (right Switch).
+     * The ungrouped section never has a bulk switch.
+     */
+    function ObjectSwitches({
+      data, disabledIds, onToggleObject, onGroupBatch, showGroupSwitch = false,
+      initialView = 'group', filterLabelKey = 'filter.onlyDisabled', t, mode = 'live',
+    }) {
+      const lockGlobalOff = mode !== 'draft';
+      const [query, setQuery] = React.useState('');
+      const [onlyOff, setOnlyOff] = React.useState(false);
+      const [viewMode, setViewMode] = React.useState(initialView);
+      const [openMap, setOpenMap] = React.useState({});
+    
+      const disabled = new Set(disabledIds ?? []);
+      const allObjects = (data?.plan?.objects ?? []).filter((o) => !o.missing);
+      const byId = new Map(allObjects.map((o) => [o.id, o]));
+      const groups = data?.groups ?? [];
+      const memberGroup = new Map();
+      for (const g of groups) for (const id of g.memberIds ?? []) if (!memberGroup.has(id)) memberGroup.set(id, g);
+    
+      const matches = (obj) => {
+        if (onlyOff && !disabled.has(obj.id) && !(lockGlobalOff && obj.globalEnabled === false)) return false;
+        const q = query.trim().toLowerCase();
+        if (!q) return true;
+        return [
+          obj.title, obj.subtitle, obj.id, obj.skillMeta?.description ?? '',
+          ...(obj.skills ?? []), ...(obj.skillItems ?? []).flatMap((it) => [it.name, it.description ?? '']),
+        ].some((s) => String(s ?? '').toLowerCase().includes(q));
+      };
+    
+      const renderRows = (items, showGroupTag = false) => items.map((obj) => h(ObjectRow, {
+        key: obj.id,
+        obj,
+        disabledHere: disabled.has(obj.id),
+        onToggle: onToggleObject,
+        groupTag: showGroupTag ? (memberGroup.get(obj.id)?.name ?? null) : null,
+        query,
+        lockGlobalOff,
+        t,
+      }));
+    
+      const isOpen = (key, fallback) => openMap[key] ?? fallback;
+      const setOpen = (key, next, fallback) => setOpenMap((prev) => ({ ...prev, [key]: next ?? !(prev[key] ?? fallback) }));
+    
+      const renderGroupNode = (key, title, members, openFallback, bulk, emptyText) => {
+        const isFiltering = Boolean(query.trim()) || onlyOff;
+        const open = isFiltering ? true : isOpen(key, openFallback);
+        const filteredMembers = members.filter(matches);
+        if (isFiltering && filteredMembers.length === 0) return null;
+        const switchable = lockGlobalOff ? members.filter((m) => m.globalEnabled !== false) : members;
+        const enabledInSwitchable = switchable.filter((m) => !disabled.has(m.id)).length;
+        const enabledCount = members.filter((m) => !disabled.has(m.id) && (lockGlobalOff ? m.globalEnabled !== false : true)).length;
+        // Tri-state tracks only switchable members so a globally-disabled member never traps the group in partial (enable-only) state.
+        const tri = switchable.length === 0 ? 'off' : (enabledInSwitchable === switchable.length ? 'on' : enabledInSwitchable === 0 ? 'off' : 'partial');
+        const triLabel = tri === 'on' ? t('groupTriAll') : tri === 'partial' ? t('groupTriPartial') : t('groupTriNone');
+        const nextEnable = tri !== 'on';
+        const groupOffCount = members.filter((m) => m.globalEnabled === false).length;
+    
+        return h('div', {
+          key, className: `fw-group-node${open ? '' : ' fw-group-node-closed'}`, 'data-group-key': key,
+        },
+          h('div', { className: 'fw-group-node-head' },
+            h('button', {
+              type: 'button', className: 'fw-group-toggle', 'aria-expanded': open ? 'true' : 'false',
+              onClick: () => setOpen(key, !open, openFallback),
+            },
+              h('span', { className: `fw-caret${open ? ' fw-caret-open' : ''}`, 'aria-hidden': 'true' }, '▸'),
+              showGroupSwitch && bulk ? h('span', { className: `fw-dot fw-dot-${tri}`, 'aria-hidden': 'true' }) : null,
+              h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } }, title),
+              h('span', { className: 'fw-muted', style: { fontSize: 12, fontWeight: 400 } },
+                bulk && showGroupSwitch
+                  ? (members.length ? `${triLabel} · ${enabledCount}/${members.length}` : `${members.length} ${t('itemsUnit')}`)
+                  : `${members.length} ${t('itemsUnit')}`),
+              groupOffCount ? h('span', { className: 'fw-muted', style: { fontSize: 11, fontWeight: 400 } }, `· ${groupOffCount} ${t('globalOffSuffix')}`) : null,
+            ),
+            bulk && showGroupSwitch && onGroupBatch ? h(Switch, {
+              checked: tri === 'on',
+              indeterminate: tri === 'partial',
+              disabled: switchable.length === 0,
+              label: `${title} ${nextEnable ? t('groupEnable') : t('groupDisable')}`,
+              title: nextEnable ? t('groupEnable') : t('groupDisable'),
+              onChange: (next) => onGroupBatch(
+                (next ? members : switchable).map((m) => m.id),
+                next,
+              ),
+            }) : null,
+          ),
+          open ? h('div', { className: 'fw-group-body' },
+            filteredMembers.length ? renderRows(filteredMembers, false)
+              : h('div', { className: 'fw-muted', style: { padding: '8px 10px', fontSize: 12 } }, emptyText || t('empty.group')),
+          ) : null,
+        );
+      };
+    
+      const groupedIds = new Set(groups.flatMap((g) => g.memberIds ?? []));
+      const ungroupedItems = allObjects.filter((o) => !groupedIds.has(o.id)).sort((a, b) => a.title.localeCompare(b.title));
+    
+      const isFiltering = Boolean(query.trim()) || onlyOff;
+      const matchedTotal = isFiltering ? allObjects.filter(matches).length : undefined;
+      const hasAnyMatch = !isFiltering || matchedTotal > 0;
+    
+      const listBody = viewMode === 'group'
+        ? h('div', { style: { flexShrink: 0 } },
+          groups.map((g) => renderGroupNode(
+            g.id,
+            g.name,
+            (g.memberIds ?? []).map((id) => byId.get(id)).filter(Boolean),
+            true,
+            true,
+            t('empty.group'),
+          )),
+          renderGroupNode('__ungrouped__', t('ungrouped'), ungroupedItems, true, false, t('empty.section')),
+          groups.length === 0 && !isFiltering ? h('div', { className: 'fw-muted', style: { fontSize: 12, padding: '0 2px 6px' } }, t('noGroups')) : null,
+        )
+        : h('div', { style: { flexShrink: 0 } },
+          renderTypePartitions(allObjects, matches, renderRows, openMap, setOpenMap, t, isFiltering),
+        );
+    
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 } },
+        h(SearchBar, {
+          value: query,
+          onChange: setQuery,
+          placeholder: t('search.placeholder'),
+          matchCount: matchedTotal,
+          totalCount: allObjects.length,
+          variant: 'float',
+          t,
+          extra: h('label', { className: 'fw-row-inline', style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', flexWrap: 'nowrap', whiteSpace: 'nowrap' } },
+            h('input', { type: 'checkbox', checked: onlyOff, onChange: (e) => setOnlyOff(e.target.checked) }),
+            t(filterLabelKey),
+          ),
+        }),
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '0 2px' } },
+          h('div', { className: 'fw-seg', role: 'group', 'aria-label': t('groupsPage.title') },
+            h('button', {
+              type: 'button', className: `fw-seg-btn${viewMode === 'group' ? ' fw-seg-btn-active' : ''}`,
+              'aria-pressed': viewMode === 'group' ? 'true' : 'false', onClick: () => setViewMode('group'),
+            }, t('viewGroup')),
+            h('button', {
+              type: 'button', className: `fw-seg-btn${viewMode === 'type' ? ' fw-seg-btn-active' : ''}`,
+              'aria-pressed': viewMode === 'type' ? 'true' : 'false', onClick: () => setViewMode('type'),
+            }, t('viewType')),
+          ),
+        ),
+        !hasAnyMatch ? h('div', { className: 'fw-muted', style: { padding: '16px 10px', textAlign: 'center', fontSize: 12 } }, t('search.noResults')) : listBody,
+      );
+    }
+    
+    function renderTypePartitions(allObjects, matches, renderRows, openMap, setOpenMap, t, isFiltering) {
+      const partitions = [
+        { key: 'part:plugin', title: t('part.plugins'), items: allObjects.filter((o) => o.category === 'plugin'), open: true },
+        { key: 'part:mcp', title: t('part.mcp'), items: allObjects.filter((o) => o.category === 'mcp'), open: true },
+        { key: 'part:skill', title: t('part.skills'), items: allObjects.filter((o) => o.category === 'skill'), open: true },
+        { key: 'part:builtin', title: t('part.builtins'), items: allObjects.filter((o) => o.category === 'builtin'), open: false },
+        { key: 'part:other', title: t('part.other'), items: allObjects.filter((o) => o.category === 'other'), open: false },
+      ];
+      return partitions.map((part) => {
+        const items = part.items.filter(matches);
+        if ((part.key === 'part:other' || isFiltering) && items.length === 0) return null;
+        const open = isFiltering ? true : (openMap[part.key] ?? part.open);
+        return h(Section, {
+          key: part.key,
+          title: part.title,
+          count: `${items.length}/${part.items.length}`,
+          defaultOpen: part.open,
+          open,
+          onToggle: (next) => setOpenMap((prev) => ({ ...prev, [part.key]: next })),
+        }, items.length ? renderRows(items, true) : h('div', { className: 'fw-muted', style: { padding: '4px 10px' } }, t('empty.section')));
+      });
+    }
+    
+    Object.assign(exports, { countSummary, ChipList, ObjectRow, ObjectSwitches });
+    };
+    __modules["src/client/preset-modal.js"] = function(exports, require) {
+    const React = require("react");
+    const { h, NamePromptModal, Dropdown } = require("src/client/common.js");
+    
+    /**
+     * Single unified modal for creating a preset: from scratch, a copy of another preset, or a workspace's current list.
+     * Nothing is written to the store until the user confirms a non-empty name.
+     */
+    function PresetCreateModal({
+      data, initialSource = 'blank', initialSourceId = null, defaultName = '',
+      currentIds = null, sourceTitle, controller, onCreated, onClose, t,
+    }) {
+      const sources = [
+        { value: 'blank', label: t('presets.sourceBlank') },
+        ...(data.presets?.length ? [{ value: 'copy', label: t('presets.sourceCopy') }] : []),
+        ...(currentIds ? [{ value: 'current', label: currentLabelOrDefault(sourceTitle, t) }] : []),
+      ];
+      const [source, setSource] = React.useState(sources.some((s) => s.value === initialSource) ? initialSource : 'blank');
+      const [sourcePresetId, setSourcePresetId] = React.useState(initialSourceId ?? data.presets?.[0]?.id ?? null);
+    
+      const selectedPreset = data.presets?.find((p) => p.id === sourcePresetId) ?? data.presets?.[0] ?? null;
+      const disabledIds = source === 'current'
+        ? currentIds
+        : source === 'copy' ? (selectedPreset?.disabledIds ?? []) : [];
+    
+      const handleSubmit = (name) => {
+        onClose();
+        void controller.actions.createPreset(name, disabledIds).then((res) => {
+          if (res?.preset?.id) {
+            controller.showToast(t('presets.savedPreset'), 'ok');
+            onCreated?.(res.preset.id);
+          }
+        });
+      };
+    
+      return h(NamePromptModal, {
+        title: t('presets.createTitle'),
+        label: t('presets.nameLabel'),
+        initialName: defaultName,
+        placeholder: t('presets.namePlaceholder'),
+        confirmLabel: t('presets.createConfirm'),
+        existingNames: (data.presets ?? []).map((p) => p.name),
+        onSubmit: handleSubmit,
+        onClose,
+        t,
+      },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          h('div', { className: 'fw-form-label' }, t('presets.sourceLabel')),
+          h('div', { className: 'fw-row-inline' },
+            h(Dropdown, {
+              value: source,
+              options: sources,
+              onChange: setSource,
+              ariaLabel: t('presets.sourceLabel'),
+              placeholder: t('presets.sourceBlank'),
+            }),
+            source === 'copy' && selectedPreset ? h(Dropdown, {
+              value: selectedPreset.id,
+              options: (data.presets ?? []).map((p) => ({ value: p.id, label: p.name })),
+              onChange: setSourcePresetId,
+              ariaLabel: t('presets.sourceCopy'),
+              placeholder: t('presets.sourceCopy'),
+            }) : null,
+          ),
+        ),
+      );
+    }
+    
+    function currentLabelOrDefault(sourceTitle, t) {
+      return sourceTitle || t('presets.sourceCurrent');
+    }
+    
+    Object.assign(exports, { PresetCreateModal });
+    };
+    __modules["src/client/groups-panel.js"] = function(exports, require) {
+    const React = require("react");
+    const { h, Badge, Dropdown, NamePromptModal, ConfirmDialog, SearchBar, SkillItemsList } = require("src/client/common.js");
+    const { countSummary } = require("src/client/object-editor.js");
+    
+    const DRAG_MIME = 'application/x-focused-workspaces';
+    
+    function readDrag(e) {
+      try {
+        return JSON.parse(e.dataTransfer.getData(DRAG_MIME) || e.dataTransfer.getData('text/plain'));
+      } catch { return null; }
+    }
+    
+    function writeDrag(e, payload) {
+      const text = JSON.stringify(payload);
+      e.dataTransfer.setData(DRAG_MIME, text);
+      e.dataTransfer.setData('text/plain', text);
+      e.dataTransfer.effectAllowed = 'move';
+    }
+    
+    function GroupsTab({ data, controller, t }) {
+      const [groupQuery, setGroupQuery] = React.useState('');
+      const [poolQuery, setPoolQuery] = React.useState('');
+      const [openMap, setOpenMap] = React.useState({});
+      const [memberOpen, setMemberOpen] = React.useState({});
+      const [dragTarget, setDragTarget] = React.useState(null);
+      const [poolLimit, setPoolLimit] = React.useState(100);
+      const [modal, setModal] = React.useState(null); // { type:'create'|'rename'|'delete', group? }
+    
+      const objects = (data.plan?.objects ?? []).filter((o) => !o.missing);
+      const byId = new Map(objects.map((o) => [o.id, o]));
+      const groups = data.groups ?? [];
+      const groupedIds = new Set(groups.flatMap((g) => g.memberIds ?? []));
+    
+      const matchesQuery = (obj, queryText) => {
+        const q = String(queryText ?? '').trim().toLowerCase();
+        if (!q) return true;
+        return [
+          obj.title, obj.subtitle, obj.id, obj.skillMeta?.description ?? '',
+          ...(obj.skills ?? []), ...(obj.skillItems ?? []).flatMap((it) => [it.name, it.description ?? '']),
+        ].some((s) => String(s ?? '').toLowerCase().includes(q));
+      };
+      const skillHitOf = (obj, queryText) => {
+        const q = String(queryText ?? '').trim().toLowerCase();
+        if (!q) return false;
+        return (obj.skillItems ?? []).some((it) => it.name.toLowerCase().includes(q) || String(it.description ?? '').toLowerCase().includes(q));
+      };
+      const byTitle = (a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+    
+      const groupMembers = (g) => (g.memberIds ?? []).map((id) => byId.get(id)).filter(Boolean).sort(byTitle);
+      const ungroupedAll = objects.filter((o) => !groupedIds.has(o.id)).sort(byTitle);
+      const ungroupedFiltered = ungroupedAll.filter((o) => matchesQuery(o, poolQuery));
+      const groupSearching = Boolean(groupQuery.trim());
+      const poolSearching = Boolean(poolQuery.trim());
+    
+      const moveMember = (memberId, groupId) => controller.actions.moveMember(memberId, groupId);
+    
+      const reorderGroupBefore = (draggedId, targetId) => {
+        const ids = groups.map((g) => g.id).filter((id) => id !== draggedId);
+        const at = ids.indexOf(targetId);
+        ids.splice(at < 0 ? ids.length : at, 0, draggedId);
+        controller.actions.reorderGroups(ids);
+      };
+    
+      const moveGroupBy = (groupId, delta) => {
+        const ids = groups.map((g) => g.id);
+        const from = ids.indexOf(groupId);
+        const to = from + delta;
+        if (from < 0 || to < 0 || to >= ids.length) return;
+        ids.splice(from, 1);
+        ids.splice(to, 0, groupId);
+        controller.actions.reorderGroups(ids);
+      };
+    
+      const renderMemberRow = (memberId, currentGroupId, queryText = '') => {
+        const obj = byId.get(memberId);
+        if (!obj) return null;
+        const groupName = currentGroupId ? (groups.find((g) => g.id === currentGroupId)?.name ?? t('ungrouped')) : t('ungrouped');
+        const subtitle = obj.subtitle && !obj.subtitle.startsWith('item:') ? obj.subtitle : countSummary(obj, t);
+        const items = obj.skillItems ?? [];
+        const detailOpen = items.length > 0 && (memberOpen[memberId] !== undefined ? Boolean(memberOpen[memberId]) : skillHitOf(obj, queryText));
+        return h('div', { key: `${currentGroupId || 'ungrouped'}:${memberId}` },
+          h('div', {
+            className: 'fw-tree-row',
+            draggable: true,
+            'data-member-id': memberId,
+            title: t('groupsPage.dragTip'),
+            onDragStart: (e) => { e.stopPropagation(); writeDrag(e, { type: 'member', id: memberId }); },
+            onDragEnd: () => setDragTarget(null),
+          },
+            h('span', { className: 'fw-drag-handle', 'aria-hidden': 'true' }, '⠿'),
+            h('div', { className: 'fw-item-text' },
+              h('div', { className: 'fw-item-title' },
+                items.length ? h('button', {
+                  type: 'button',
+                  className: `fw-caret fw-caret-btn${detailOpen ? ' fw-caret-open' : ''}`,
+                  'aria-expanded': detailOpen ? 'true' : 'false',
+                  'aria-label': `${t('detail.expandSkills')} ${obj.title}`,
+                  title: t('detail.expandSkills'),
+                  onClick: (e) => { e.stopPropagation(); setMemberOpen((prev) => ({ ...prev, [memberId]: !detailOpen })); },
+                }, '▸') : null,
+                obj.title,
+                obj.kind !== 'bundle' ? h(Badge, { tone: 'muted', style: { marginLeft: 6 } }, t(`kind.${obj.kind}`)) : null,
+              ),
+              subtitle !== obj.title ? h('div', { className: 'fw-item-sub fw-clamp-2', title: subtitle }, subtitle) : null,
+            ),
+            h(Dropdown, {
+              value: currentGroupId ?? '',
+              options: [
+                { value: '', label: t('ungrouped') },
+                ...groups.map((g) => ({ value: g.id, label: g.name })),
+              ],
+              onChange: (v) => moveMember(memberId, v || null),
+              triggerLabel: '⋯',
+              hideChevron: true,
+              iconButton: true,
+              ariaLabel: `${t('groupsPage.moveTo')} ${obj.title}`,
+              placeholder: `${groupName}`,
+            }),
+          ),
+          detailOpen ? h('div', { style: { margin: '0 8px 6px 28px' } },
+            h(SkillItemsList, { items, query: skillHitOf(obj, queryText) ? queryText : '', t }),
+          ) : null,
+        );
+      };
+    
+      const renderGroupNode = (g, index) => {
+        const members = groupMembers(g);
+        const shown = members.filter((o) => matchesQuery(o, groupQuery));
+        if (groupSearching && shown.length === 0) return null;
+        const isOpen = groupSearching ? true : (openMap[g.id] ?? true);
+        const isDragOver = dragTarget === g.id;
+    
+        return h('div', {
+          key: g.id,
+          className: `fw-group-node${isOpen ? '' : ' fw-group-node-closed'}${isDragOver ? ' fw-drag-over' : ''}`,
+          'data-group-id': g.id,
+          onDragOver: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (dragTarget !== g.id) setDragTarget(g.id);
+          },
+          onDragLeave: (e) => {
+            if (e.currentTarget.contains(e.relatedTarget)) return;
+            if (dragTarget === g.id) setDragTarget(null);
+          },
+          onDrop: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDragTarget(null);
+            const payload = readDrag(e);
+            if (!payload) return;
+            if (payload.type === 'member' && payload.id) moveMember(payload.id, g.id);
+            else if (payload.type === 'group' && payload.id && payload.id !== g.id) reorderGroupBefore(payload.id, g.id);
+          },
+        },
+          h('div', { className: 'fw-group-node-head' },
+            h('span', {
+              className: 'fw-drag-handle', draggable: true, title: t('groupsPage.dragGroupTip'),
+              onDragStart: (e) => { e.stopPropagation(); writeDrag(e, { type: 'group', id: g.id }); },
+              onDragEnd: () => setDragTarget(null),
+            }, '⠿'),
+            h('button', {
+              type: 'button', className: 'fw-group-toggle', 'aria-expanded': isOpen ? 'true' : 'false',
+              onClick: () => setOpenMap((prev) => ({ ...prev, [g.id]: !isOpen })),
+            },
+              h('span', { className: `fw-caret${isOpen ? ' fw-caret-open' : ''}`, 'aria-hidden': 'true' }, '▸'),
+              h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } }, g.name),
+              h('span', { className: 'fw-muted', style: { fontSize: 12, fontWeight: 400 } }, `${members.length} ${t('itemsUnit')}`),
+            ),
+            h(Dropdown, {
+              mode: 'menu',
+              options: [
+                { value: 'rename', label: t('groupsPage.renameAction') },
+                { value: 'up', label: t('groupsPage.moveUp'), disabled: index === 0 },
+                { value: 'down', label: t('groupsPage.moveDown'), disabled: index === groups.length - 1 },
+                { separator: true, value: `sep-${g.id}` },
+                { value: 'delete', label: t('groupsPage.delete'), danger: true },
+              ],
+              onChange: (action) => {
+                if (action === 'rename') setModal({ type: 'rename', group: g });
+                else if (action === 'delete') setModal({ type: 'delete', group: g });
+                else if (action === 'up') moveGroupBy(g.id, -1);
+                else if (action === 'down') moveGroupBy(g.id, 1);
+              },
+              triggerLabel: '⋯',
+              hideChevron: true,
+              iconButton: true,
+              ariaLabel: `${t('groupsPage.moreActions')} ${g.name}`,
+            }),
+          ),
+          isOpen ? h('div', { className: 'fw-group-body' },
+            shown.length ? shown.map((o) => renderMemberRow(o.id, g.id, groupQuery))
+              : h('div', { className: 'fw-muted', style: { padding: '8px 10px', fontSize: 12 } }, members.length ? t('empty.section') : t('empty.group')),
+          ) : null,
+        );
+      };
+    
+      const ungroupedBody = poolSearching ? true : (openMap.__ungrouped__ ?? true);
+      const groupMatchCount = groups.filter((g) => groupMembers(g).some((o) => matchesQuery(o, groupQuery))).length;
+      const existingNames = modal?.type === 'create'
+        ? groups.map((g) => g.name)
+        : modal?.type === 'rename' ? groups.filter((g) => g.id !== modal.group.id).map((g) => g.name) : null;
+    
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+        h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('groupsPage.subtitle')),
+    
+        h('div', { className: 'fw-group-layout' },
+          h('div', { className: 'fw-group-main' },
+            h(SearchBar, {
+              value: groupQuery,
+              onChange: setGroupQuery,
+              placeholder: t('search.placeholder'),
+              matchCount: groupSearching ? groupMatchCount : undefined,
+              totalCount: groups.length,
+              variant: 'float',
+              t,
+              extra: h('button', {
+                type: 'button', className: 'fw-btn fw-btn-sm fw-btn-primary', onClick: () => setModal({ type: 'create' }),
+              }, t('groupsPage.create')),
+            }),
+            groupSearching && groupMatchCount === 0
+              ? h('div', { className: 'fw-muted', style: { padding: '16px 10px', textAlign: 'center', fontSize: 12 } }, t('search.noResults'))
+              : (groups.length ? groups.map(renderGroupNode) : h('div', { className: 'fw-card fw-card-body fw-muted' }, t('noGroups'))),
+          ),
+          h('div', {
+            className: `fw-card fw-ungrouped-drop fw-ungrouped-card${dragTarget === '__ungrouped__' ? ' fw-drag-over' : ''}`,
+            'data-ungrouped-drop': 'true',
+            onDragOver: (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (dragTarget !== '__ungrouped__') setDragTarget('__ungrouped__');
+            },
+            onDragLeave: (e) => {
+              if (e.currentTarget.contains(e.relatedTarget)) return;
+              if (dragTarget === '__ungrouped__') setDragTarget(null);
+            },
+            onDrop: (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setDragTarget(null);
+              const payload = readDrag(e);
+              if (payload?.type === 'member' && payload.id) moveMember(payload.id, null);
+            },
+          },
+            h('div', { className: 'fw-card-head', style: { borderBottom: 0, flex: 'none' } },
+              h('button', {
+                type: 'button', className: 'fw-group-toggle', 'aria-expanded': ungroupedBody ? 'true' : 'false',
+                onClick: () => setOpenMap((prev) => ({ ...prev, __ungrouped__: !ungroupedBody })),
+              },
+                h('span', { className: `fw-caret${ungroupedBody ? ' fw-caret-open' : ''}`, 'aria-hidden': 'true' }, '▸'),
+                h('span', { style: { fontWeight: 600 } }, t('ungrouped')),
+                h('span', { className: 'fw-muted', style: { fontSize: 12 } }, String(ungroupedAll.length)),
+              ),
+            ),
+            ungroupedBody ? h(React.Fragment, null,
+              h(SearchBar, {
+                value: poolQuery,
+                onChange: (v) => { setPoolQuery(v); setPoolLimit(100); },
+                placeholder: t('search.placeholder'),
+                matchCount: poolSearching ? ungroupedFiltered.length : undefined,
+                totalCount: ungroupedAll.length,
+                variant: 'inline',
+                t,
+              }),
+              h('div', { className: 'fw-muted', style: { fontSize: 11, padding: '6px 12px', borderBottom: '1px solid var(--dsw-alias-border-l1)', flex: 'none' } }, t('groupsPage.poolHint')),
+              h('div', { className: 'fw-ungrouped-list' },
+                ungroupedFiltered.length === 0
+                  ? h('div', { className: 'fw-muted', style: { padding: 10, fontSize: 12 } }, poolSearching ? t('search.noResults') : t('empty.section'))
+                  : ungroupedFiltered.slice(0, poolLimit).map((o) => renderMemberRow(o.id, null, poolQuery)),
+                ungroupedFiltered.length > poolLimit ? h('div', { style: { padding: 6 } },
+                  h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => setPoolLimit((n) => n + 200) }, `${t('groupsPage.showMore')} (+${ungroupedFiltered.length - poolLimit})`),
+                ) : null,
+              ),
+            ) : null,
+          ),
+        ),
+    
+        modal?.type === 'create' || modal?.type === 'rename' ? h(NamePromptModal, {
+          title: modal.type === 'create' ? t('groupsPage.createTitle') : t('groupsPage.renameTitle'),
+          label: t('groupsPage.nameLabel'),
+          initialName: modal.type === 'rename' ? modal.group.name : '',
+          placeholder: t('groupsPage.namePlaceholder'),
+          confirmLabel: modal.type === 'create' ? t('groupsPage.create') : t('groupsPage.renameAction'),
+          existingNames,
+          onClose: () => setModal(null),
+          onSubmit: (name) => {
+            setModal(null);
+            if (modal.type === 'create') {
+              void controller.actions.createGroup(name).then((res) => {
+                if (res?.group) controller.showToast(`${t('groupsPage.create')}: ${res.group.name}`, 'ok');
+              });
+            } else {
+              controller.actions.renameGroup(modal.group.id, name);
+            }
+          },
+          t,
+        }) : null,
+    
+        modal?.type === 'delete' ? h(ConfirmDialog, {
+          title: t('groupsPage.deleteConfirmTitle'),
+          body: `${t('groupsPage.deleteConfirmBody')} ${modal.group.memberIds?.length ?? 0}`,
+          confirmLabel: t('groupsPage.confirmDelete'),
+          cancelLabel: t('cancel'), danger: true, t,
+          onClose: undefined,
+          onCancel: () => setModal(null),
+          onConfirm: () => { setModal(null); controller.actions.deleteGroup(modal.group.id); },
+        }) : null,
+      );
+    }
+    
+    Object.assign(exports, { GroupsTab });
+    };
+    __modules["src/client/diag-panel.js"] = function(exports, require) {
+    const React = require("react");
+    const { h, Section, Badge, Dropdown, Switch } = require("src/client/common.js");
+    const { parseItemId, isOwnerTopId } = require("lib/policy.mjs");
+    
+    function ownerOptions(objects, t, { includeAuto = false } = {}) {
+      const opts = [];
+      if (includeAuto) opts.push({ value: '__auto__', label: t('diag.restoreAuto') });
+      for (const o of objects.filter((o) => o.kind === 'bundle' && !o.missing)) {
+        opts.push({ value: o.id, label: o.title, hint: o.subtitle, group: t('part.plugins') });
+      }
+      for (const o of objects.filter((o) => /^(builtin|row):/.test(o.id) && !o.missing)) {
+        opts.push({ value: o.id, label: o.title, hint: o.subtitle || o.id, group: t('part.builtins') });
+      }
+      return opts;
+    }
+    
+    function OwnerDropdown({ data, value, onChange, placeholder, allowAuto = false, ariaLabel, t }) {
+      const options = ownerOptions(data.plan?.objects ?? [], t, { includeAuto: allowAuto });
+      return h(Dropdown, {
+        value: value ?? '',
+        options,
+        onChange,
+        placeholder,
+        ariaLabel: ariaLabel || placeholder,
+        searchable: true,
+        searchPlaceholder: t('diag.ownerSearchPlaceholder'),
+        small: true,
+        menuWidth: 320,
+      });
+    }
+    
+    function ruleSourceLabel(policy, t) {
+      if (!policy) return '—';
+      if (policy.source === 'preset') return `${t('ruleSourcePreset')}${policy.presetName}`;
+      if (policy.source === 'preset-inherited') return `${t('ruleSourcePresetInh')}${policy.presetName}`;
+      if (policy.source === 'custom') return t('ruleSourceCustom');
+      if (policy.source === 'custom-inherited') return t('ruleSourceCustomInh');
+      return t('ruleSourceNone');
+    }
+    
+    function DiagnosticsTab({ data, controller, t }) {
+      const manualCount = Object.keys(data.assignments ?? {}).length + (data.standaloneItems ?? []).length;
+    
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        data.loadBackupPath ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, `${t('diag.loadBackup')}：${data.loadBackupPath}`) : null,
+        h('div', { className: 'fw-banner fw-banner-info' }, t('diag.globalScopeHint')),
+        h(UnassignedCard, { data, controller, t }),
+        h(ManualCorrectionsCard, { data, controller, t, manualCount }),
+        h(LinksCard, { data, controller, t }),
+        h('div', { className: 'fw-card' },
+          h('div', { style: { padding: '4px 12px 12px' } },
+            h(Section, {
+              title: t('diag.techTitle'), defaultOpen: false,
+            },
+              h(TechDetails, { data, controller, t }),
+            ),
+          ),
+        ),
+      );
+    }
+    
+    function UnassignedCard({ data, controller, t }) {
+      const [query, setQuery] = React.useState('');
+      const [selected, setSelected] = React.useState(() => new Set());
+      const [busy, setBusy] = React.useState(false);
+      const [limits, setLimits] = React.useState({ tools: 50, sections: 50, contexts: 50 });
+    
+      const u = data.plan?.unassigned ?? { tools: [], sections: [], contexts: [] };
+      const q = query.trim().toLowerCase();
+      const filter = (items) => (items ?? []).filter((it) => !q || it.name.toLowerCase().includes(q) || String(it.preview ?? '').toLowerCase().includes(q));
+      const groups = [
+        { key: 'tools', title: t('diag.unassignedTools'), items: filter(u.tools) },
+        { key: 'sections', title: t('diag.unassignedSections'), items: filter(u.sections) },
+        { key: 'contexts', title: t('diag.unassignedContexts'), items: filter(u.contexts) },
+      ];
+      const total = groups.reduce((n, g) => n + g.items.length, 0);
+    
+      const toggleOne = (id, checked) => setSelected((prev) => {
+        const next = new Set(prev);
+        if (checked) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    
+      const toggleGroup = (items, checked) => setSelected((prev) => {
+        const next = new Set(prev);
+        for (const it of items) {
+          if (checked) next.add(it.id);
+          else next.delete(it.id);
+        }
+        return next;
+      });
+    
+      const runBatch = async (kind, value) => {
+        if (!selected.size || busy) return;
+        setBusy(true);
+        try {
+          const res = await controller.batchOwnership(selected, kind, value);
+          setSelected(new Set());
+          controller.showToast(
+            `${t('diag.batchSummaryPrefix')}${res.ok}${t('diag.batchSummaryOk')}${res.failed ? `, ${res.failed}${t('diag.batchSummaryFail')}` : ''}`,
+            res.failed ? 'warn' : 'ok',
+          );
+        } finally {
+          setBusy(false);
+        }
+      };
+    
+      const renderGroup = (group) => {
+        if (!group.items.length) return null;
+        const allChecked = group.items.every((it) => selected.has(it.id));
+        const limit = limits[group.key] ?? 50;
+        return h(Section, { key: group.key, title: group.title, count: group.items.length },
+          h('div', { className: 'fw-row-inline', style: { padding: '2px 10px 6px', fontSize: 12 } },
+            h('label', { className: 'fw-row-inline', style: { cursor: 'pointer' } },
+              h('input', { type: 'checkbox', checked: allChecked, onChange: (e) => toggleGroup(group.items, e.target.checked) }),
+              h('span', { className: 'fw-muted' }, t('diag.reasonNote')),
+            ),
+          ),
+          group.items.slice(0, limit).map((it) => h('div', {
+            key: it.id, className: 'fw-tree-row', 'data-unassigned-id': it.id,
+            style: { borderBottom: '1px solid var(--dsw-alias-border-l1)', borderRadius: 0, padding: '8px 10px' },
+          },
+            h('input', { type: 'checkbox', checked: selected.has(it.id), 'aria-label': `${it.name}`, onChange: (e) => toggleOne(it.id, e.target.checked) }),
+            h('div', { className: 'fw-item-text' },
+              h('div', { className: 'fw-mono' },
+                it.name,
+                h('span', { className: 'fw-muted' }, ` · ${it.chars} ${t('diag.charsUnit')}`),
+              ),
+              it.preview ? h('div', { className: 'fw-item-sub' }, it.preview.slice(0, 120)) : null,
+            ),
+            h('div', { className: 'fw-item-right' },
+              h(OwnerDropdown, {
+                data, value: '',
+                placeholder: t('diag.chooseOwner'),
+                ariaLabel: `${t('diag.chooseOwner')} ${it.name}`,
+                onChange: (ownerId) => { void controller.actions.assignItem(it.id, ownerId); },
+                t,
+              }),
+              h('button', {
+                type: 'button', className: 'fw-btn fw-btn-sm',
+                onClick: () => controller.actions.setStandalone(it.id, true),
+              }, t('diag.makeStandalone')),
+            ),
+          )),
+          group.items.length > limit ? h('div', { style: { padding: '6px 10px' } },
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => setLimits((prev) => ({ ...prev, [group.key]: (prev[group.key] ?? 50) + 200 })) },
+              `${t('diag.showMore')} (${group.items.length - limit})`),
+          ) : null,
+        );
+      };
+    
+      return h('div', { className: 'fw-card' },
+        h('div', { className: 'fw-card-head' },
+          h('span', null, t('diag.unassignedTitle')),
+          h('span', { className: 'fw-badge fw-badge-muted' }, String(total)),
+        ),
+        h('div', { className: 'fw-card-body', style: { borderBottom: '1px solid var(--dsw-alias-border-l1)' } },
+          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.unassignedHint')),
+          h('input', { className: 'fw-input', placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'), value: query, onChange: (e) => setQuery(e.target.value) }),
+          selected.size > 0 ? h('div', { className: 'fw-toolbar', style: { padding: '8px 10px' } },
+            h('span', { style: { fontSize: 12, fontWeight: 500 } }, `${t('diag.batchSelectedPrefix')}${selected.size}`),
+            h(Dropdown, {
+              options: ownerOptions(data.plan?.objects ?? [], t),
+              value: '__none__',
+              placeholder: t('diag.batchAssign'),
+              onChange: (target) => { void runBatch('assign', target); },
+              searchable: true,
+              searchPlaceholder: t('diag.ownerSearchPlaceholder'),
+              small: true,
+              ariaLabel: t('diag.batchAssign'),
+              menuWidth: 300,
+            }),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', disabled: busy, onClick: () => { void runBatch('standalone', true); } }, t('diag.batchStandalone')),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-ghost', onClick: () => setSelected(new Set()) }, t('diag.batchClear')),
+          ) : null,
+        ),
+        h('div', { style: { padding: '0 12px 12px' } },
+          groups.map(renderGroup),
+          total === 0 ? h('div', { className: 'fw-muted', style: { padding: 10 } }, '✓') : null,
+        ),
+      );
+    }
+    
+    function ManualCorrectionsCard({ data, controller, t, manualCount }) {
+      const assignments = Object.entries(data.assignments ?? {});
+      const standalone = data.standaloneItems ?? [];
+      const byId = new Map((data.plan?.objects ?? []).map((o) => [o.id, o]));
+      const itemLabel = (itemId) => parseItemId(itemId)?.name ?? itemId;
+    
+      return h('div', { className: 'fw-card' },
+        h('div', { className: 'fw-card-head' },
+          h('span', null, t('diag.manualTitle')),
+          h('span', { className: 'fw-badge fw-badge-muted' }, String(manualCount)),
+        ),
+        h('div', { className: 'fw-card-body' },
+          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.manualHint')),
+          manualCount === 0 ? h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.emptyManual')) : null,
+          assignments.map(([itemId, target]) => h('div', { key: `a:${itemId}`, className: 'fw-tree-row', style: { padding: '6px 4px', flexWrap: 'wrap' } },
+            h('span', { className: 'fw-mono' }, itemLabel(itemId)),
+            h(Badge, { tone: 'muted' }, t('diag.manualOwnerTag')),
+            h('span', { className: 'fw-muted', style: { fontSize: 12 } }, target === 'none' ? t('diag.forcedUnassigned') : (byId.get(target)?.title ?? target)),
+            h('span', { className: 'fw-spacer' }),
+            h('div', { className: 'fw-row-inline' },
+              h(OwnerDropdown, {
+                data, value: target === 'none' ? '' : target,
+                placeholder: t('diag.changeOwner'),
+                ariaLabel: `${t('diag.changeOwner')} ${itemLabel(itemId)}`,
+                onChange: (ownerId) => { void controller.actions.assignItem(itemId, ownerId); },
+                t,
+              }),
+              h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.actions.assignItem(itemId, null) }, t('diag.restoreAuto')),
+            ),
+          )),
+          standalone.map((itemId) => h('div', { key: `s:${itemId}`, className: 'fw-tree-row', style: { padding: '6px 4px', flexWrap: 'wrap' } },
+            h('span', { className: 'fw-mono' }, itemLabel(itemId)),
+            h(Badge, { tone: 'muted' }, t('diag.manualStandaloneTag')),
+            h('span', { className: 'fw-spacer' }),
+            h('div', { className: 'fw-row-inline' },
+              h(OwnerDropdown, {
+                data, value: '',
+                placeholder: t('diag.changeOwner'),
+                ariaLabel: `${t('diag.chooseOwner')} ${itemLabel(itemId)}`,
+                onChange: (ownerId) => { void controller.actions.assignItem(itemId, ownerId); },
+                t,
+              }),
+              h('button', {
+                type: 'button', className: 'fw-btn fw-btn-sm', title: t('standalone.removeHint'),
+                onClick: () => controller.actions.setStandalone(itemId, false),
+              }, t('standalone.remove')),
+            ),
+          )),
+        ),
+      );
+    }
+    
+    function LinksCard({ data, controller, t }) {
+      const [q, setQ] = React.useState('');
+      const [skillLimit, setSkillLimit] = React.useState(50);
+      const bundles = (data.plan?.objects ?? []).filter((o) => o.kind === 'bundle' && !o.missing);
+      const query = q.trim().toLowerCase();
+    
+      const allMcpRows = (data.plan?.mcpAllServers ?? []).map((srv) => ({ key: `mcp:${srv}`, label: srv }));
+      for (const key of Object.keys(data.links ?? {})) {
+        if (key.startsWith('mcp:') && !allMcpRows.some((r) => r.key === key)) allMcpRows.push({ key, label: key.slice('mcp:'.length) });
+      }
+      const skillNameSet = new Set();
+      const bundledSkillNames = new Set();
+      for (const o of data.plan?.objects ?? []) {
+        for (const s of o.skills ?? []) {
+          skillNameSet.add(s);
+          if (isOwnerTopId(o.id)) bundledSkillNames.add(s);
+        }
+      }
+      for (const key of Object.keys(data.links ?? {})) {
+        if (key.startsWith('skill:')) skillNameSet.add(key.slice('skill:'.length));
+      }
+      const allSkillRows = [...skillNameSet].sort().map((name) => ({ key: `skill:${name}`, label: name }));
+    
+      const mcpRows = allMcpRows.filter((r) => !query || r.label.toLowerCase().includes(query));
+      const skillRows = allSkillRows.filter((r) => !query || r.label.toLowerCase().includes(query));
+    
+      const linkDropdown = (row) => {
+        const current = data.links?.[row.key] ?? '__auto__';
+        const bundledSkill = row.key.startsWith('skill:') && bundledSkillNames.has(row.key.slice('skill:'.length));
+        const isCurrentIndependent = data.links?.[row.key] === 'independent';
+        const options = [
+          { value: '__auto__', label: t('diag.autoLink') },
+          { value: 'independent', label: t('diag.independentOption'), disabled: bundledSkill && !isCurrentIndependent, hint: bundledSkill ? t('diag.independentOwnedHint') : undefined },
+          ...bundles.map((b) => ({ value: b.id, label: b.title, hint: b.subtitle, group: t('part.plugins') })),
+        ];
+        if (current !== '__auto__' && current !== 'independent' && !options.some((o) => o.value === current)) {
+          options.splice(1, 0, { value: current, label: current, hint: t('diag.missingLinkTarget') });
+        }
+        return h(Dropdown, {
+          value: current === '__auto__' || data.links?.[row.key] === '__auto__' ? '__auto__' : current,
+          options,
+          onChange: (v) => controller.actions.setLink(row.key, v === '__auto__' ? null : v),
+          searchable: bundles.length > 8,
+          searchPlaceholder: t('diag.ownerSearchPlaceholder'),
+          small: true,
+          ariaLabel: `${t('diag.linksTitle')} ${row.label}`,
+          menuWidth: 300,
+        });
+      };
+    
+      return h('div', { className: 'fw-card' },
+        h('div', { className: 'fw-card-head' }, t('diag.linksTitle')),
+        h('div', { className: 'fw-card-body' },
+          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.linksHint')),
+          h('input', { className: 'fw-input', placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'), value: q, onChange: (e) => setQ(e.target.value) }),
+          h(Section, { title: t('diag.linkMcpTitle'), count: mcpRows.length, defaultOpen: false },
+            mcpRows.map((row) => h('div', { key: row.key, className: 'fw-tree-row', style: { justifyContent: 'space-between' } },
+              h('span', null, row.label), linkDropdown(row))),
+          ),
+          h(Section, { title: t('diag.linkSkillTitle'), count: skillRows.length, defaultOpen: false },
+            skillRows.slice(0, skillLimit).map((row) => h('div', { key: row.key, className: 'fw-tree-row', style: { justifyContent: 'space-between' } },
+              h('span', null, row.label), linkDropdown(row))),
+            skillRows.length > skillLimit ? h('div', { style: { padding: 4 } },
+              h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => setSkillLimit((n) => n + 200) }, t('diag.showMore')),
+            ) : null,
+          ),
+        ),
+      );
+    }
+    
+    function TechDetails({ data, controller, t }) {
+      const sessions = data.diagnostics?.sessions ?? [];
+      const missingIds = new Set();
+      for (const s of sessions) for (const m of s.missing ?? []) missingIds.add(m);
+      const warnings = data.diagnostics?.inventoryWarnings ?? [];
+    
+      const copyText = (text) => {
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(text).then(() => controller.showToast(t('diag.copiedId'), 'ok'), () => {});
+          }
+        } catch { /* clipboard optional */ }
+      };
+    
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, marginTop: 8 } },
+        h('div', { className: 'fw-card' },
+          h('div', { className: 'fw-card-head' },
+            h('span', null, t('diag.liveTitle')),
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.load(true).catch(() => {}) }, t('refresh')),
+          ),
+          h('div', { style: { overflowX: 'auto' } },
+            !sessions.length ? h('div', { className: 'fw-card-body fw-muted' }, t('diag.emptySessions')) : h('table', { className: 'fw-table' },
+              h('thead', null, h('tr', null, h('th', null, t('diag.colSession')), h('th', null, t('diag.colCwd')), h('th', null, t('diag.colRule')), h('th', null, t('diag.colCounts')))),
+              h('tbody', null, sessions.map((s) => h('tr', { key: s.sessionId },
+                h('td', { className: 'fw-mono' },
+                  h('span', { title: s.sessionId }, `${s.sessionId.slice(0, 12)}…`),
+                  h('button', { type: 'button', className: 'fw-btn fw-btn-ghost fw-btn-sm', title: `${t('diag.copyId')}: ${s.sessionId}`, onClick: () => copyText(s.sessionId) }, '⧉'),
+                ),
+                h('td', { className: 'fw-mono', title: s.cwd, style: { maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, s.cwd),
+                h('td', null, ruleSourceLabel(s.policy, t)),
+                h('td', null, `${s.counts.tools} ${t('unit.tools')} · ${s.counts.sections} ${t('unit.sections')} · ${s.counts.contexts} ${t('unit.contexts')} · ${s.counts.skills} ${t('unit.skills')} · ${s.counts.mcpServers} ${t('unit.mcp')}`),
+              ))),
+            ),
+          ),
+        ),
+        missingIds.size ? h('div', { className: 'fw-banner fw-banner-warn' }, `${t('diag.missingRefs')}：${[...missingIds].join(', ')}`) : null,
+        warnings.length ? h('div', { className: 'fw-card' },
+          h('div', { className: 'fw-card-head' }, t('diag.inventoryWarn')),
+          h('div', { className: 'fw-card-body' }, warnings.map((w, i) => h('div', { key: i, className: 'fw-warn-text', style: { fontSize: 12 } }, w))),
+        ) : null,
+        h('div', { className: 'fw-card' },
+          h('div', { className: 'fw-card-head' }, t('diag.logs')),
+          h('div', { className: 'fw-card-body' },
+            h('div', { className: 'fw-row-inline', style: { justifyContent: 'space-between' } },
+              h('span', { style: { fontSize: 12 } }, t('diag.agentTool')),
+              h(Switch, { checked: data.settings?.agentTool !== false, onChange: (next) => controller.actions.setAgentTool(next), label: t('diag.agentTool') }),
+            ),
+            h('div', { className: 'fw-muted fw-mono', style: { overflowWrap: 'anywhere' } }, `${t('diag.storagePath')}: ${data.storePath}`),
+            h('div', null, h('a', { className: 'fw-btn fw-btn-sm', href: controller.exportUrl(), download: true }, t('diag.exportBackup'))),
+            data.events?.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              data.events.map((ev, i) => h('div', { key: `${ev.at}-${i}`, className: ev.level === 'error' ? 'fw-error-text' : (ev.level === 'warn' ? 'fw-warn-text' : 'fw-muted'), style: { fontSize: 12 } }, `[${new Date(ev.at).toLocaleTimeString()}] ${ev.message}`)),
+            ) : h('div', { className: 'fw-muted' }, t('diag.noLogs')),
+          ),
+        ),
+      );
+    }
+    
+    Object.assign(exports, { ruleSourceLabel, DiagnosticsTab });
     };
     return __load("src/client/index.js").default;
   }

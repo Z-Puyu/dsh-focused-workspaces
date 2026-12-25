@@ -218,3 +218,113 @@ test('protected tools never appear as claimable unassigned items', () => {
   const plan = buildPlan(input);
   assert.ok(!plan.unassigned.tools.some((t) => t.name === 'run_code' || t.name === 'focused_workspaces'));
 });
+
+test('protected sections cannot synthesise standalone objects, static hits group terminal tools to bundle', () => {
+  const store = emptyStore();
+  store.standaloneItems = ['item:section:mcp-resource-servers', 'item:section:persona'];
+  const input = baseInput();
+  input.store = store;
+  input.tools.push(
+    { name: 'terminal_open', chars: 200 },
+    { name: 'terminal_close', chars: 200 },
+    { name: 'user_terminal_read', chars: 200 },
+  );
+  input.bundles.push({
+    name: '@deepseek-ai/dsh-experimental-terminal-bundle',
+    availability: 'profile',
+    enabled: true,
+    rows: [
+      { rowId: 'optional-tool-terminal', moduleName: '@deepseek-ai/dsh-tool-terminal', entryId: 'include:optional-tool-terminal' },
+      { rowId: 'optional-terminal-panel', moduleName: '@deepseek-ai/dsh-terminal-panel', entryId: 'include:optional-terminal-panel' },
+    ],
+  });
+  input.rows.push(
+    { rowId: 'optional-tool-terminal', moduleName: '@deepseek-ai/dsh-tool-terminal', globalEnabled: true },
+    { rowId: 'optional-terminal-panel', moduleName: '@deepseek-ai/dsh-terminal-panel', globalEnabled: true },
+    { rowId: 'terminal-controller', moduleName: '@deepseek-ai/dsh-api-terminal-controller', globalEnabled: true },
+  );
+  input.bundles[2].rows.push({ rowId: 'terminal-controller', moduleName: '@deepseek-ai/dsh-api-terminal-controller', entryId: 'include:terminal-controller' });
+  input.staticToolHits = {
+    terminal_open: 'bundle:@deepseek-ai/dsh-experimental-terminal-bundle',
+    terminal_close: 'bundle:@deepseek-ai/dsh-experimental-terminal-bundle',
+    user_terminal_read: 'bundle:@deepseek-ai/dsh-experimental-terminal-bundle',
+  };
+  const plan = buildPlan(input);
+  assert.ok(!plan.objects.some((o) => o.id === 'item:section:mcp-resource-servers'));
+  assert.ok(!plan.objects.some((o) => o.id === 'item:section:persona'));
+  const term = plan.objects.find((o) => o.id === 'bundle:@deepseek-ai/dsh-experimental-terminal-bundle');
+  assert.ok(term);
+  for (const n of ['terminal_open', 'terminal_close', 'user_terminal_read']) assert.ok(term.tools.includes(n), `${n} in terminal bundle`);
+  assert.ok(!plan.unassigned.tools.some((t) => t.name.startsWith('terminal') || t.name.startsWith('user_terminal')));
+});
+
+test('bundled skills fold into owner via provider/short-name fallback with skillItems and chars', () => {
+  const input = {
+    bundles: [
+      { name: '@local/dsh-scribe', title: 'Scribe', availability: 'profile', enabled: true, rows: [{ rowId: 'scribe', moduleName: '@local/dsh-scribe', entryId: 'include:scribe' }] },
+      { name: '@opdsh/unity-plugin', title: 'Unity', availability: 'profile', enabled: true, rows: [{ rowId: 'unity', moduleName: '@opdsh/unity-plugin', entryId: 'include:unity' }] },
+      { name: 'alpha', title: 'Alpha', availability: 'profile', enabled: true, rows: [{ rowId: 'alpha', moduleName: 'alpha', entryId: 'include:alpha' }] },
+      { name: 'alpha-beta', title: 'Alpha Beta', availability: 'profile', enabled: true, rows: [{ rowId: 'alpha-beta', moduleName: 'alpha-beta', entryId: 'include:alpha-beta' }] },
+    ],
+    rows: [
+      { rowId: 'scribe', moduleName: '@local/dsh-scribe', globalEnabled: true },
+      { rowId: 'unity', moduleName: '@opdsh/unity-plugin', globalEnabled: true },
+    ],
+    tools: [], sections: [], contexts: [], mcpServers: [],
+    packages: [{ name: '@local/dsh-scribe', dir: 'C:\\pkgs\\node_modules\\@local\\dsh-scribe' }],
+    rowPackages: {},
+    skills: [
+      { name: 'scribe-book', description: '建书技能', provider: 'scribe', path: 'D:\\work\\scribe\\skills\\scribe-book\\SKILL.md', modelInvocable: true, userInvocable: true },
+      { name: 'scribe-plan', description: '排节点技能', provider: 'dsh-scribe', path: 'D:\\work\\scribe\\skills\\scribe-plan\\SKILL.md', modelInvocable: false, userInvocable: false },
+      { name: 'optimize-audio', description: 'audio optimisation', provider: 'unity-plugin-upstream', path: 'C:\\Users\\x\\.dsh\\cache\\unity-skills\\optimize-audio\\SKILL.md', modelInvocable: true, userInvocable: true },
+      { name: 'indep-skill', description: 'standalone user skill', provider: 'dsh-skill-filesystem', path: 'C:\\Users\\x\\.dsh\\skills\\indep-skill\\SKILL.md', modelInvocable: true, userInvocable: true },
+      { name: 'ambig-skill', description: 'ambiguous provider', provider: 'alpha-beta-extra', path: 'C:\\else\\ambig\\SKILL.md', modelInvocable: true, userInvocable: true },
+    ],
+    store: emptyStore(),
+  };
+  const plan = buildPlan(input);
+  const byId = new Map(plan.objects.map((o) => [o.id, o]));
+
+  const scribe = byId.get('bundle:@local/dsh-scribe');
+  assert.deepEqual(scribe.skills.sort(), ['scribe-book', 'scribe-plan']);
+  assert.equal(byId.get('skill:scribe-book'), undefined);
+  assert.equal(scribe.skillItems.length, 2);
+  const planItem = scribe.skillItems.find((it) => it.name === 'scribe-plan');
+  assert.equal(planItem.globalEnabled, false, 'bundled skill disabled at source exposes read-only state');
+  assert.ok(planItem.chars > 0 && scribe.chars >= scribe.skillItems.reduce((s, it) => s + it.chars, 0), 'bundle chars include bundled skill catalog chars');
+
+  const unity = byId.get('bundle:@opdsh/unity-plugin');
+  assert.ok(unity.skills.includes('optimize-audio'), 'upstream cache provider folds into unity bundle');
+  assert.ok(byId.get('skill:indep-skill'), 'non-plugin filesystem skill stays standalone');
+  assert.ok(byId.get('skill:ambig-skill'), 'ambiguous provider prefix stays conservative standalone');
+});
+
+test('package with bare dsh short name does not swallow built-in dsh-* skill providers', () => {
+  const input = {
+    bundles: [
+      { name: '@next-ai-drawio/dsh', title: 'Next AI Draw.io', availability: 'profile', enabled: true, rows: [{ rowId: 'drawio-live-canvas', moduleName: '@next-ai-drawio/dsh', entryId: 'include:drawio-live-canvas' }] },
+      { name: '@scope/dsh-code', title: 'Code Helper', availability: 'profile', enabled: true, rows: [{ rowId: 'code-helper', moduleName: '@scope/dsh-code', entryId: 'include:code-helper' }] },
+    ],
+    rows: [
+      { rowId: 'drawio-live-canvas', moduleName: '@next-ai-drawio/dsh', globalEnabled: true },
+      { rowId: 'code-helper', moduleName: '@scope/dsh-code', globalEnabled: true },
+    ],
+    tools: [{ name: 'mcp__drawio__start_session', chars: 100 }], sections: [], contexts: [], mcpServers: [{ name: 'drawio', statusState: 'connected' }],
+    packages: [{ name: '@next-ai-drawio/dsh', dir: 'C:\\pkgs\\node_modules\\@next-ai-drawio\\dsh' }],
+    rowPackages: { 'drawio-live-canvas': 'C:\\pkgs\\node_modules\\@next-ai-drawio\\dsh' },
+    skills: [
+      { name: 'personalized-pages', description: 'page planning', provider: 'dsh-personalized-pages', modelInvocable: true, userInvocable: false },
+      { name: 'official-plugins', description: 'official plugins', provider: 'dsh-official-plugins', modelInvocable: true, userInvocable: false },
+      { name: 'diagnose-windows-sandbox-acl', description: 'acl fix', provider: 'dsh-windows-acl', path: 'F:\\dsh\\node_modules\\@deepseek-ai\\dsh-sandbox-windows-acl\\assets\\diagnose-windows-sandbox-acl\\SKILL.md', modelInvocable: true, userInvocable: true },
+    ],
+    store: emptyStore(),
+  };
+  const plan = buildPlan(input);
+  const byId = new Map(plan.objects.map((o) => [o.id, o]));
+  assert.deepEqual(byId.get('bundle:@next-ai-drawio/dsh')?.skills ?? [], [], 'drawio bundle gets zero built-in skills');
+  assert.equal(byId.get('bundle:@next-ai-drawio/dsh')?.skillItems, undefined);
+  assert.ok(byId.get('skill:personalized-pages'), 'personalized-pages stays standalone');
+  assert.ok(byId.get('skill:official-plugins'), 'official-plugins stays standalone');
+  assert.ok(byId.get('skill:diagnose-windows-sandbox-acl'), 'sandbox acl skill stays standalone');
+  assert.deepEqual(byId.get('bundle:@scope/dsh-code')?.skills ?? [], [], 'bare short prefix code- cannot swallow unrelated providers');
+});

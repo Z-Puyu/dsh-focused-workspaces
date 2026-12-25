@@ -1,5 +1,5 @@
 import React from 'react';
-import { h, Styles } from './common.js';
+import { h, Styles, ToastHost } from './common.js';
 import { createController, PANEL_ID } from './controller.js';
 import { WorkspaceModal } from './modal.js';
 import { MainPanel } from './main-panel.js';
@@ -50,6 +50,7 @@ const plugin = {
     }, function FocusOverlayEntry(props) {
       return h(React.Fragment, null,
         h(Styles),
+        h(ToastHost, { controller: props.controller, t: props.t }),
         h(WorkspaceModal, { store: props.dialogStore, controller: props.controller, t: props.t, selectPanel: () => selectFocusedPanel(ctx) }),
       );
     }));

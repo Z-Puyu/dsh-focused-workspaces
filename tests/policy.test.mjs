@@ -12,6 +12,7 @@ import {
   clearDirRule,
   createPreset,
   updatePresetDisabled,
+  updatePreset,
   deletePreset,
   copyDirAsPreset,
   createGroup,
@@ -20,7 +21,10 @@ import {
   assignItem,
   setLink,
   itemIdOf,
+  setCustomRule,
+  reconcileSkillOwnership,
 } from '../lib/policy.mjs';
+import { buildPlan } from '../lib/plan.mjs';
 
 const samplePlan = {
   objects: [
@@ -159,4 +163,78 @@ test('normaliseStore isolates malformed fields and repairs dangling preset bindi
   assert.deepEqual(store.rules['d:/dangling'], { kind: 'custom', disabledIds: [] });
   assert.equal(store.rules['d:/bad'], undefined);
   assert.equal(store.presets.length, 1);
+});
+
+test('protected shared section is stripped on load and cannot become standalone', () => {
+  const pid = itemIdOf('section', 'mcp-resource-servers');
+  const store = normaliseStore({
+    standaloneItems: [pid, itemIdOf('tool', 'mystery_tool')],
+    rules: { 'D:\\W': { kind: 'custom', disabledIds: [pid, 'mcp:photoshop'] } },
+    presets: [{ id: 'p-1', name: 'P', disabledIds: [pid] }],
+  });
+  assert.ok(!store.standaloneItems.includes(pid));
+  assert.deepEqual(store.rules['d:/w'].disabledIds, ['mcp:photoshop']);
+  assert.deepEqual(store.presets[0].disabledIds, []);
+  assert.throws(() => setStandaloneItem(emptyStore(), pid, true), /受保护/);
+});
+
+test('updatePreset commits name and disabled list together in one revision bump', () => {
+  const created = createPreset(emptyStore(), { name: '原名', disabledIds: ['mcp:photoshop'] }).store;
+  const next = updatePreset(created, 'p-1', { name: '新名', disabledIds: ['bundle:ponytail'] });
+  assert.equal(next.revision, created.revision + 1);
+  assert.equal(next.presets[0].name, '新名');
+  assert.deepEqual(next.presets[0].disabledIds, ['bundle:ponytail']);
+  assert.throws(() => updatePreset(created, 'p-1', { name: '  ', disabledIds: [] }), /预设名称不能为空/);
+});
+
+test('reconcileSkillOwnership migrates real buildPlan output (including independent self-lock and builtin owners) idempotently', () => {
+  let store = emptyStore();
+  store = setCustomRule(store, 'D:/w', ['skill:scribe-book', 'skill:office', 'skill:obsidian', 'mcp:playwright']);
+  store = createPreset(store, { name: 'P1', disabledIds: ['skill:scribe-book', 'skill:obsidian'] }).store;
+  store = createGroup(store, 'G1').store;
+  store = moveMemberToGroup(store, 'skill:scribe-book', 'g-1');
+  store = moveMemberToGroup(store, 'skill:obsidian', 'g-1');
+  store = setLink(store, 'skill:scribe-book', 'independent');
+  store = setLink(store, 'skill:obsidian', 'independent');
+
+  const baseInput = {
+    bundles: [
+      { name: '@local/dsh-scribe', title: 'Scribe', availability: 'profile', enabled: true, rows: [{ rowId: 'scribe', moduleName: '@local/dsh-scribe', entryId: 'include:scribe' }] },
+      { name: '@deepseek-ai/dsh-base', title: 'Core', availability: 'installation', enabled: true, rows: [{ rowId: 'skill-office', moduleName: '@deepseek-ai/dsh-skill-office', entryId: 'include:skill-office' }] },
+    ],
+    rows: [
+      { rowId: 'scribe', moduleName: '@local/dsh-scribe', globalEnabled: true },
+      { rowId: 'skill-office', moduleName: '@deepseek-ai/dsh-skill-office', globalEnabled: true },
+    ],
+    packages: [{ name: '@local/dsh-scribe', dir: 'C:\\pkgs\\@local\\dsh-scribe' }],
+    rowPackages: { 'skill-office': 'F:\\dsh\\node_modules\\@deepseek-ai\\dsh-skill-office' },
+    skills: [
+      { name: 'scribe-book', description: 'book', provider: 'scribe', path: 'D:\\src\\scribe\\skills\\scribe-book\\SKILL.md', modelInvocable: true, userInvocable: true },
+      { name: 'office', description: 'office skill', provider: 'dsh-office', path: 'F:\\dsh\\node_modules\\@deepseek-ai\\dsh-skill-office\\skills\\office\\SKILL.md', modelInvocable: true, userInvocable: true },
+      { name: 'obsidian', description: 'notes', provider: 'filesystem', path: 'C:\\Users\\x\\.dsh\\skills\\obsidian\\SKILL.md', modelInvocable: true, userInvocable: true },
+    ],
+    tools: [], sections: [{ name: 'scribe', chars: 50 }], contexts: [], mcpServers: [],
+  };
+
+  // Real buildPlan honours legacy `independent` link, so scribe-book starts outside bundle.skills (the old self-lock trap).
+  const planBefore = buildPlan({ ...baseInput, store });
+  assert.ok(!planBefore.objects.find((o) => o.id === 'bundle:@local/dsh-scribe').skills.includes('scribe-book'));
+
+  const first = reconcileSkillOwnership(store, planBefore);
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.store.rules['d:/w'].disabledIds, ['mcp:playwright', 'skill:obsidian']);
+  assert.deepEqual(first.store.presets.find((p) => p.id === 'p-1').disabledIds, ['skill:obsidian']);
+  assert.deepEqual(first.store.groups.find((g) => g.id === 'g-1').memberIds, ['skill:obsidian']);
+  assert.equal(first.store.links['skill:scribe-book'], undefined, 'legacy independent link on bundled skill removed');
+  assert.equal(first.store.links['skill:obsidian'], 'independent', 'independent link on standalone skill kept');
+  assert.ok(first.result.restoredOwners.includes('Scribe'), 'warns singly-disabled skill resumes with bundle');
+  assert.ok(first.result.restoredOwners.length >= 2, 'builtin-owned office skill also reported as restored');
+
+  // Rebuilding plan from migrated store folds migrated skills into their owners, and reconcile becomes a no-op.
+  const planAfter = buildPlan({ ...baseInput, store: first.store });
+  assert.ok(planAfter.objects.find((o) => o.id === 'bundle:@local/dsh-scribe').skills.includes('scribe-book'));
+  assert.ok(planAfter.objects.find((o) => o.id === 'builtin:skill-office').skills.includes('office'));
+  const second = reconcileSkillOwnership(first.store, planAfter);
+  assert.equal(second.changed, false);
+  assert.equal(second.store, first.store, 'idempotent pass keeps reference and revision');
 });

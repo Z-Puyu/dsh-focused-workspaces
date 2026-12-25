@@ -1,6 +1,6 @@
 {
   "name": "dsh-focused-workspaces",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "Per-workspace context focus for DeepSeek Harness: control plugin, MCP and skill prompt footprint with linked presets and groups.",
   "license": "MIT",

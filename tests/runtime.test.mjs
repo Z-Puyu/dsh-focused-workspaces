@@ -85,7 +85,10 @@ test('stripMcpResourceServerNames edits trailing JSON array cleanly', () => {
   const cleaned = stripMcpResourceServerNames(original, new Set(['photoshop']));
   assert.ok(cleaned.includes('["drawio","rider"]'));
   assert.ok(!cleaned.includes('photoshop'));
-  assert.equal(stripMcpResourceServerNames(original, new Set(['drawio', 'photoshop', 'rider'])), '');
+  const allOff = stripMcpResourceServerNames(original, new Set(['drawio', 'photoshop', 'rider']));
+  assert.ok(allOff.startsWith('## MCP resource servers'), 'protected section header preserved');
+  assert.ok(allOff.includes('[]'), 'empty server list kept as [] rather than blanking section');
+  assert.ok(!/drawio|photoshop|rider/.test(allOff));
   assert.equal(stripMcpResourceServerNames(original, new Set(['other'])), original);
 });
 

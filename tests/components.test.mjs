@@ -49,13 +49,25 @@ function createHookRuntime() {
     try { return Component(props); } finally { stack.pop(); }
   }
 
-  function expand(node, depth = 0) {
+  const framesByKey = new Map();
+  function renderWithFrame(Component, props, key) {
+    let frame = framesByKey.get(key);
+    if (!frame) { frame = { hooks: [], cursor: 0 }; framesByKey.set(key, frame); }
+    frame.cursor = 0;
+    stack.push(frame);
+    try { return Component(props); } finally { stack.pop(); }
+  }
+
+  function expand(node, path = '0', depth = 0) {
     if (depth > 60 || node === null || node === undefined || typeof node !== 'object') return node;
-    if (Array.isArray(node)) return node.map((c) => expand(c, depth + 1)).filter((c) => c !== null && c !== undefined);
+    if (Array.isArray(node)) return node.map((c, i) => expand(c, `${path}[${i}]`, depth + 1)).filter((c) => c !== null && c !== undefined);
     if (!node.__element) return node;
-    if (node.type === 'FRAGMENT') return expand(node.props.children, depth + 1);
-    if (typeof node.type === 'function') return expand(renderFn(node.type, node.props), depth + 1);
-    return { ...node, props: { ...node.props, children: expand(node.props.children, depth + 1) } };
+    if (node.type === 'FRAGMENT') return expand(node.props.children, `${path}:frag`, depth + 1);
+    if (typeof node.type === 'function') {
+      const key = `${path}:${node.type.name || 'fn'}`;
+      return expand(renderWithFrame(node.type, node.props, key), `${key}:out`, depth + 1);
+    }
+    return { ...node, props: { ...node.props, children: expand(node.props.children, `${path}:c`, depth + 1) } };
   }
 
   function collect(node, predicate, out = []) {
@@ -82,6 +94,10 @@ function makeSamplePlan() {
       origin: 'user', globalEnabled: true, globalNote: '', missing: false,
       tools: [], sections: ['ponytail'], contexts: [], skills: ['ponytail', 'ponytail-audit'], mcpServers: [],
       aliases: ['ponytail'],
+      skillItems: [
+        { name: 'ponytail', description: '懒人模式说明', chars: 120, globalEnabled: true, globalNote: '' },
+        { name: 'ponytail-audit', description: '全仓过度设计审计说明', chars: 120, globalEnabled: false, globalNote: '已在技能来源中全局停用' },
+      ],
     },
     {
       id: 'mcp:photoshop', kind: 'mcp', category: 'mcp', title: 'photoshop', subtitle: 'MCP 服务器 · 已连接',
@@ -189,12 +205,23 @@ test('WorkspaceModal and MainPanel render full component trees cleanly with read
   assert.equal(psSwitch.props['aria-checked'], 'false', 'photoshop switch reflects disabled rule');
   const comfySwitch = switches.find((s) => String(s.props['aria-label']).includes('comfy'));
   assert.equal(comfySwitch.props.disabled, true, 'globally-disabled comfy switch is greyed/disabled');
+  assert.equal(comfySwitch.props['aria-checked'], 'false', 'globally-disabled comfy switch reads off, not enabled');
+
+  // No native <select> remains in modal or any main-panel tab (custom portal Dropdown replaces them).
+  assert.equal(hookRt.collect(renderedOverlay, (n) => n.type === 'select').length, 0, 'modal uses custom Dropdown, zero native select');
+  // Unified group tree: group header has separate expand button and bulk switch; ungrouped has NO bulk switch.
+  const groupNode = hookRt.collect(renderedOverlay, (n) => n.props?.['data-group-key'] === 'g-1')[0];
+  assert.ok(groupNode, 'group section renders as a tree node');
+  const groupSwitches = hookRt.collect(groupNode, (n) => n.props?.role === 'switch');
+  assert.equal(groupSwitches.length, 2, 'group node has group switch in header plus member switch(es), separated');
+  const ungroupedNode = hookRt.collect(renderedOverlay, (n) => n.props?.['data-group-key'] === '__ungrouped__')[0];
+  assert.ok(ungroupedNode, 'ungrouped section renders in modal');
+  assert.ok(!hookRt.collect(ungroupedNode, (n) => n.props?.role === 'switch' && String(n.props['aria-label']).includes('整组')).length, 'ungrouped has no bulk switch');
 
   // Modal detail is read-only: expand ponytail row detail by finding detail button and invoking its onClick via a fresh render.
   // Global assignment controls are not rendered when onAssignItem is absent.
   const texts = hookRt.textOf(renderedOverlay);
-  assert.ok(texts.includes('插件') && texts.includes('场景分组'));
-  assert.ok(!hookRt.collect(renderedOverlay, (n) => n.type === 'select' && n.props?.['aria-label'] === flatZh['transfer.label']).length, 'no global ownership transfer selects inside modal');
+  assert.ok(texts.includes('分组') && texts.includes('未分组'));
 
   // Render MainPanel across all three tabs.
   const main = registrations.get('main|focused-workspaces');
@@ -202,5 +229,236 @@ test('WorkspaceModal and MainPanel render full component trees cleanly with read
     main.opts.inject().controller.state.set({ ...main.opts.inject().controller.state.getSnapshot(), mainTab: tabKey, data: serverData, status: 'ready' });
     const tree = hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
     assert.ok(hookRt.collect(tree, (n) => n.type === 'button' || n.type === 'select').length > 0, `${tabKey} tab renders controls`);
+    assert.equal(hookRt.collect(tree, (n) => n.type === 'select').length, 0, `${tabKey} tab has zero native select`);
   }
+});
+
+test('search finds bundled skillItems with auto-expand and GroupsTab has independent left/right search bars', async () => {
+  buildClient();
+  const code = readFileSync(resolve(root, 'client.js'), 'utf8');
+  const hookRt = createHookRuntime();
+  let factory = null;
+  const serverData = makeServerData(emptyStore());
+  const fetchMock = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, data: serverData }) });
+
+  const context = vm.createContext({
+    window: { __ModuleLoader__: { load(def) { if (def.id === 'dsh-focused-workspaces') factory = def.factory; } } },
+    console: { warn() {}, error() {} },
+    document: { baseURI: 'http://127.0.0.1:63622/', addEventListener() {}, removeEventListener() {} },
+    HTMLElement: class {},
+    URL, setTimeout, clearTimeout, fetch: fetchMock,
+  });
+  vm.runInContext(code, context);
+  const plugin = factory((id) => (id === 'react' ? hookRt.ReactShim : id === 'react-dom' ? { createPortal: (n) => n } : {}));
+  const registrations = new Map();
+  const ctx = {
+    locale: { register() { return () => {}; }, bind() { return (k) => flatZh[k] ?? k; } },
+    slots: {
+      inject(name, cb) { cb(); },
+      register(opts, comp) { registrations.set(`${opts.name}|${opts.id ?? opts.key}`, { opts, comp }); return () => {}; },
+    },
+    effect(fn) { fn(); return () => {}; },
+    inject(deps, cb) { cb(ctx); },
+    contextMenus: { register() { return () => {}; } },
+    get() { return undefined; },
+  };
+  plugin.apply(ctx);
+  const t = (key) => flatZh[key] ?? key;
+  const overlay = registrations.get('shell.overlay|dsh-focused-workspaces');
+  const controller = overlay.opts.inject().controller;
+  await controller.load(true);
+  controller.openDialog('ws-1', '本项目', 'D:\\DSH Workspaces\\dsh-focused-workspaces');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const renderOverlay = () => hookRt.expand(hookRt.ReactShim.createElement(overlay.comp, { ...overlay.opts.inject(), t }));
+  let tree = renderOverlay();
+  const searchInput = hookRt.collect(tree, (n) => n.props?.className === 'fw-search-input')[0];
+  assert.ok(searchInput, 'prominent search bar input exists at top of list');
+  assert.equal(searchInput.props.placeholder, '搜索插件、技能或描述…');
+  searchInput.props.onChange({ target: { value: 'ponytail-audit' } });
+
+  tree = renderOverlay();
+  const text = hookRt.textOf(tree);
+  assert.ok(hookRt.collect(tree, (n) => n.props?.['data-object-id'] === 'bundle:ponytail').length === 1, 'ponytail bundle found via bundled skill name');
+  assert.ok(text.includes('全仓过度设计审计说明'), 'matched bundled skill auto-expanded its detail');
+  assert.ok(!text.includes('Obsidian vault 操作技能'), 'unrelated standalone skill filtered out by group search');
+
+  const clearBtn = hookRt.collect(tree, (n) => n.props?.className === 'fw-search-clear')[0];
+  assert.ok(clearBtn, 'clear button appears when query non-empty');
+  clearBtn.props.onClick();
+  tree = renderOverlay();
+  const inputAgain = hookRt.collect(tree, (n) => n.props?.className === 'fw-search-input')[0];
+  inputAgain.props.onChange({ target: { value: 'no-such-object-xyz' } });
+  tree = renderOverlay();
+  assert.ok(hookRt.textOf(tree).includes('没有匹配的条目'), 'empty result state shown instead of blank area');
+
+  // GroupsTab: two independent search bars and full-height ungrouped card without fixed 560px cap.
+  const main = registrations.get('main|focused-workspaces');
+  const mcontroller = main.opts.inject().controller;
+  mcontroller.state.set({ ...mcontroller.state.getSnapshot(), mainTab: 'groups', data: serverData, status: 'ready' });
+  const groupsTree = hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  const groupInputs = hookRt.collect(groupsTree, (n) => n.props?.className === 'fw-search-input');
+  assert.equal(groupInputs.length, 2, 'left groups list and right ungrouped pool each have their own search input');
+  const card = hookRt.collect(groupsTree, (n) => String(n.props?.className ?? '').includes('fw-ungrouped-card'))[0];
+  assert.ok(card, 'ungrouped card uses viewport-height class');
+  assert.equal(card.props.style?.maxHeight, undefined, 'no inline 560px maxHeight cap on ungrouped card');
+  groupInputs[1].props.onChange({ target: { value: 'obsidian' } });
+  const regrouped = hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  assert.ok(hookRt.collect(regrouped, (n) => n.props?.['data-member-id'] === 'skill:obsidian').length >= 1, 'right search filters ungrouped pool');
+});
+
+test('group header switch can disable group containing globally-disabled member; preset draft can edit globally-disabled item', async () => {
+  buildClient();
+  const code = readFileSync(resolve(root, 'client.js'), 'utf8');
+  const hookRt = createHookRuntime();
+  let factory = null;
+
+  // Put globally-disabled mcp:comfy into group g-1 alongside mcp:photoshop.
+  let s = emptyStore();
+  const g = createGroup(s, '混合组');
+  s = moveMemberToGroup(g.store, 'mcp:photoshop', g.group.id);
+  s = moveMemberToGroup(s, 'mcp:comfy', g.group.id);
+  const serverData = makeServerData(s);
+  serverData.groups = s.groups;
+
+  const mutateBodies = [];
+  const fetchMock = async (url, init) => {
+    if (String(url).includes('/mutate')) {
+      mutateBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: serverData }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, data: serverData }) };
+  };
+  const context = vm.createContext({
+    window: { __ModuleLoader__: { load(def) { if (def.id === 'dsh-focused-workspaces') factory = def.factory; } } },
+    console: { warn() {}, error() {} },
+    document: { baseURI: 'http://127.0.0.1:63622/', addEventListener() {}, removeEventListener() {} },
+    HTMLElement: class {},
+    URL, setTimeout, clearTimeout, fetch: fetchMock,
+  });
+  vm.runInContext(code, context);
+  const plugin = factory((id) => (id === 'react' ? hookRt.ReactShim : id === 'react-dom' ? { createPortal: (n) => n } : {}));
+  const registrations = new Map();
+  const ctx = {
+    locale: { register() { return () => {}; }, bind() { return (k) => flatZh[k] ?? k; } },
+    slots: {
+      inject(name, cb) { cb(); },
+      register(opts, comp) { registrations.set(`${opts.name}|${opts.id ?? opts.key}`, { opts, comp }); return () => {}; },
+    },
+    effect(fn) { fn(); return () => {}; },
+    inject(deps, cb) { cb(ctx); },
+    contextMenus: { register() { return () => {}; } },
+    get() { return undefined; },
+  };
+  plugin.apply(ctx);
+  const t = (key) => flatZh[key] ?? key;
+  const overlay = registrations.get('shell.overlay|dsh-focused-workspaces');
+  const controller = overlay.opts.inject().controller;
+  await controller.load(true);
+  controller.openDialog('ws-1', '本项目', 'D:\\DSH Workspaces\\dsh-focused-workspaces');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const renderOverlay = () => hookRt.expand(hookRt.ReactShim.createElement(overlay.comp, { ...overlay.opts.inject(), t }));
+  const tree = renderOverlay();
+  const groupNode = hookRt.collect(tree, (n) => n.props?.['data-group-key'] === g.group.id)[0];
+  const groupSwitch = hookRt.collect(groupNode, (n) => n.props?.role === 'switch' && String(n.props['aria-label']).includes('整组'))[0];
+  assert.ok(groupSwitch, 'group header switch exists for group containing a globally-disabled member');
+  // Invoke the actual button onClick (Switch maps non-indeterminate click to !checked).
+  groupSwitch.props.onClick({ stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 40));
+  const batchCall = mutateBodies.find((b) => b.action === 'groupBatch');
+  assert.ok(batchCall, 'group batch action dispatched');
+  assert.equal(batchCall.enabled, false, 'clicking group switch sends disable (not trapped in enable-only)');
+  assert.deepEqual(batchCall.memberIds.sort(), ['mcp:photoshop'], 'disable batch skips globally-disabled member');
+
+  // Preset editor draft mode: globally-disabled mcp:comfy must remain editable so user can remove it from draft.
+  s = createPreset(s, { name: '含全局停用项预设', disabledIds: ['mcp:comfy'] }).store;
+  const presetData = makeServerData(s);
+  const main = registrations.get('main|focused-workspaces');
+  const mcontroller = main.opts.inject().controller;
+  mcontroller.state.set({ ...mcontroller.state.getSnapshot(), mainTab: 'presets', selectedPresetId: 'p-1', data: presetData, status: 'ready' });
+  const presetTree = hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  const comfyRow = hookRt.collect(presetTree, (n) => n.props?.['data-object-id'] === 'mcp:comfy')[0];
+  const comfySwitch = hookRt.collect(comfyRow, (n) => n.props?.role === 'switch')[0];
+  assert.equal(comfySwitch.props.disabled, false, 'draft mode switch is not locked by global-disabled status');
+  assert.equal(comfySwitch.props['aria-checked'], 'false', 'preset draft already has comfy disabled so toggle reads off');
+  comfySwitch.props.onClick({ stopPropagation() {} });
+  const draft = mcontroller.state.getSnapshot().presetDrafts['p-1'];
+  assert.ok(draft && !draft.disabledIds.includes('mcp:comfy'), 'user can remove globally-disabled item from preset draft');
+});
+
+test('search expands manually collapsed groups in modal and IME composing Enter does not submit group create modal', async () => {
+  buildClient();
+  const code = readFileSync(resolve(root, 'client.js'), 'utf8');
+  const hookRt = createHookRuntime();
+  let factory = null;
+  let s = emptyStore();
+  const g = createGroup(s, '测试分组');
+  s = moveMemberToGroup(g.store, 'skill:obsidian', g.group.id);
+  const serverData = makeServerData(s);
+
+  const mutateCalls = [];
+  const fetchMock = async (url, init) => {
+    if (init?.method === 'POST') mutateCalls.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ ok: true, data: serverData }) };
+  };
+  const context = vm.createContext({
+    window: { __ModuleLoader__: { load(def) { if (def.id === 'dsh-focused-workspaces') factory = def.factory; } } },
+    console: { warn() {}, error() {} },
+    document: { baseURI: 'http://127.0.0.1:63622/', addEventListener() {}, removeEventListener() {} },
+    HTMLElement: class {},
+    URL, setTimeout, clearTimeout, fetch: fetchMock,
+  });
+  vm.runInContext(code, context);
+  const plugin = factory((id) => (id === 'react' ? hookRt.ReactShim : id === 'react-dom' ? { createPortal: (n) => n } : {}));
+  const registrations = new Map();
+  const ctx = {
+    locale: { register() { return () => {}; }, bind() { return (k) => flatZh[k] ?? k; } },
+    slots: {
+      inject(name, cb) { cb(); },
+      register(opts, comp) { registrations.set(`${opts.name}|${opts.id ?? opts.key}`, { opts, comp }); return () => {}; },
+    },
+    effect(fn) { fn(); return () => {}; },
+    inject(deps, cb) { cb(ctx); },
+    contextMenus: { register() { return () => {}; } },
+    get() { return undefined; },
+  };
+  plugin.apply(ctx);
+  const t = (key) => flatZh[key] ?? key;
+  const overlay = registrations.get('shell.overlay|dsh-focused-workspaces');
+  await overlay.opts.inject().controller.load(true);
+  overlay.opts.inject().controller.openDialog('ws-1', '本项目', 'D:\\DSH Workspaces\\dsh-focused-workspaces');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const renderOverlay = () => hookRt.expand(hookRt.ReactShim.createElement(overlay.comp, { ...overlay.opts.inject(), t }));
+  let tree = renderOverlay();
+  const groupNode = hookRt.collect(tree, (n) => n.props?.['data-group-key'] === g.group.id)[0];
+  const toggleBtn = hookRt.collect(groupNode, (n) => n.props?.className === 'fw-group-toggle')[0];
+  toggleBtn.props.onClick();
+  tree = renderOverlay();
+  const collapsedNode = hookRt.collect(tree, (n) => n.props?.['data-group-key'] === g.group.id)[0];
+  assert.ok(String(collapsedNode.props.className).includes('fw-group-node-closed'), 'group manually collapsed before search');
+
+  const searchInput = hookRt.collect(tree, (n) => n.props?.className === 'fw-search-input')[0];
+  searchInput.props.onChange({ target: { value: 'obsidian' } });
+  tree = renderOverlay();
+  const searchedNode = hookRt.collect(tree, (n) => n.props?.['data-group-key'] === g.group.id)[0];
+  assert.ok(searchedNode, 'matched group visible');
+  assert.ok(!String(searchedNode.props.className).includes('fw-group-node-closed'), 'search auto-expands manually collapsed group so match is visible');
+
+  // Groups tab: create-group NamePromptModal ignores Enter while IME composing.
+  const main = registrations.get('main|focused-workspaces');
+  const mcontroller = main.opts.inject().controller;
+  mcontroller.state.set({ ...mcontroller.state.getSnapshot(), mainTab: 'groups', data: serverData, status: 'ready' });
+  const renderMain = () => hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  let mainTree = renderMain();
+  const createBtn = hookRt.collect(mainTree, (n) => n.type === 'button' && hookRt.textOf(n) === '新建分组')[0];
+  createBtn.props.onClick();
+  mainTree = renderMain();
+  const nameInput = hookRt.collect(mainTree, (n) => n.type === 'input' && n.props?.className === 'fw-input')[0];
+  assert.ok(nameInput, 'group create modal input rendered');
+  nameInput.props.onChange({ target: { value: '输入法名称' } });
+  nameInput.props.onKeyDown({ key: 'Enter', isComposing: true, nativeEvent: { isComposing: true }, keyCode: 13, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mutateCalls.length, 0, 'Enter during IME composition does not submit group creation');
 });

@@ -197,7 +197,7 @@ test('runtime narrows tools, sections, resource names, resources and skills per 
   await store.update((s) => toggleTopObject(s, 'D:\\Bar', 'mcp:photoshop', false));
   runtime.reconcileAllSync();
   assert.ok(bar._deny().includes('mcp__photoshop__open'));
-  assert.ok(fakeSkills.invalidateCacheCalls > 0);
+  assert.equal(fakeSkills.invalidateCacheCalls, 0, 'rule changes never flush host skill cache (wrapper filters after cache)');
 
   // Agent status tool view reflects per-session policy.
   const status = await runtime.agentStatus(foo);

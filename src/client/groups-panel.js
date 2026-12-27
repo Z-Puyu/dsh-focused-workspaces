@@ -1,5 +1,5 @@
 import React from 'react';
-import { h, Badge, Dropdown, NamePromptModal, ConfirmDialog, SearchBar, SkillItemsList } from './common.js';
+import { h, Badge, Dropdown, NamePromptModal, ConfirmDialog, SearchBar, SkillItemsList, InventoryNotice } from './common.js';
 import { countSummary } from './object-editor.js';
 
 const DRAG_MIME = 'application/x-focused-workspaces';
@@ -17,7 +17,7 @@ function writeDrag(e, payload) {
   e.dataTransfer.effectAllowed = 'move';
 }
 
-export function GroupsTab({ data, controller, t }) {
+export function GroupsTab({ data, controller, t, busy = false, error = null }) {
   const [groupQuery, setGroupQuery] = React.useState('');
   const [poolQuery, setPoolQuery] = React.useState('');
   const [openMap, setOpenMap] = React.useState({});
@@ -25,6 +25,13 @@ export function GroupsTab({ data, controller, t }) {
   const [dragTarget, setDragTarget] = React.useState(null);
   const [poolLimit, setPoolLimit] = React.useState(100);
   const [modal, setModal] = React.useState(null); // { type:'create'|'rename'|'delete', group? }
+
+  if (!data.plan) {
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+      h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('groupsPage.subtitle')),
+      h(InventoryNotice, { data, controller, t, busy, error }),
+    );
+  }
 
   const objects = (data.plan?.objects ?? []).filter((o) => !o.missing);
   const byId = new Map(objects.map((o) => [o.id, o]));

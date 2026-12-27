@@ -46,6 +46,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale'],
       apply(ctx) {
         const controller = createController();
+        ctx.effect(() => () => controller.dispose(), `${PACKAGE_ID}: controller`);
     
         ctx.effect(() => {
           const a = ctx.locale.register(NS, { zh: flatZh, en: flatEn });
@@ -547,6 +548,37 @@ window.__ModuleLoader__.load({
       );
     }
     
+    /** Shared inventory availability state: never present an unfinished scan as empty data. */
+    function InventoryNotice({ data, controller, t, busy = false, error = null }) {
+      const inventory = data?.inventory ?? {};
+      const status = inventory.status ?? (data?.plan ? 'ready' : 'pending');
+      const retry = () => { controller.load(true).catch(() => {}); };
+      if (!data?.plan) {
+        if ((status === 'error' || error) && !busy) {
+          const detail = inventory.error || error;
+          return h('div', { className: 'fw-card fw-card-body' },
+            h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, t('inventory.failed')),
+            detail ? h('div', { className: 'fw-muted fw-mono', style: { fontSize: 12, overflowWrap: 'anywhere' } }, detail) : null,
+            h('div', null, h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: retry }, t('retry'))),
+          );
+        }
+        return h('div', { className: 'fw-card fw-card-body' },
+          h('div', { style: { fontSize: 13, fontWeight: 500 } }, t('inventory.loading')),
+          h(LoadingBlock, { text: t('inventory.loading'), hint: t('inventory.pendingHint') }),
+        );
+      }
+      if (busy || status === 'refreshing') {
+        return h('div', { className: 'fw-banner fw-banner-info', role: 'status' }, t('inventory.updating'));
+      }
+      if (inventory.stale || error) {
+        return h('div', { className: 'fw-banner fw-banner-warn', role: 'status', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 } },
+          h('span', null, t('inventory.incomplete')),
+          h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: retry }, t('retry')),
+        );
+      }
+      return null;
+    }
+    
     /** Single floating toast host (rendered once on shell.overlay) so layout never shifts. */
     function ToastHost({ controller, t }) {
       const view = React.useSyncExternalStore(controller.state.subscribe, controller.state.getSnapshot);
@@ -583,7 +615,7 @@ window.__ModuleLoader__.load({
       ), document.body);
     }
     
-    Object.assign(exports, { h, Styles, Switch, Modal, NamePromptModal, ConfirmDialog, Section, Dropdown, Badge, SearchBar, SkillItemsList, LoadingBlock, ToastHost });
+    Object.assign(exports, { h, Styles, Switch, Modal, NamePromptModal, ConfirmDialog, Section, Dropdown, Badge, SearchBar, SkillItemsList, LoadingBlock, InventoryNotice, ToastHost });
     };
     __modules["src/client/controller.js"] = function(exports, require) {
     const { toggleTopObject, setGroupMembersEnabled, setRulePreset, setCustomRule, clearDirRule, createPreset, updatePreset, deletePreset, createGroup, renameGroup, deleteGroup, reorderGroups, moveMemberToGroup, setStandaloneItem, assignItem, setLink, setAgentToolSetting } = require("lib/policy.mjs");
@@ -652,7 +684,7 @@ window.__ModuleLoader__.load({
       return r && typeof r === 'object' && r.store ? r.store : r;
     };
     
-    function createController() {
+    function createController({ pollBaseMs = 500, pollMaxMs = 5000 } = {}) {
       const dialog = createObservable(null);
       const state = createObservable({
         status: 'idle', data: null, error: null, pending: 0, saveError: null, toast: null,
@@ -663,6 +695,10 @@ window.__ModuleLoader__.load({
       let toastTimer = null;
       let loadSeq = 0;
       let pendingOptimistic = [];
+      let inventoryTimer = null;
+      let inventoryWatchers = 0;
+      let inventoryPollAttempt = 0;
+      let disposed = false;
     
       function patchState(patch) {
         state.set({ ...state.getSnapshot(), ...patch });
@@ -689,28 +725,91 @@ window.__ModuleLoader__.load({
         return merged;
       }
     
+      function clearInventoryTimer() {
+        if (inventoryTimer) {
+          clearTimeout(inventoryTimer);
+          inventoryTimer = null;
+        }
+      }
+    
+      function scheduleInventoryPoll() {
+        if (disposed || inventoryWatchers === 0 || inventoryTimer) return;
+        const status = state.getSnapshot().data?.inventory?.status;
+        if (status !== 'pending' && status !== 'refreshing') {
+          inventoryPollAttempt = 0;
+          return;
+        }
+        const delay = Math.min(pollBaseMs * (2 ** Math.min(inventoryPollAttempt, 4)), pollMaxMs);
+        inventoryPollAttempt += 1;
+        inventoryTimer = setTimeout(() => {
+          inventoryTimer = null;
+          if (disposed || inventoryWatchers === 0) return;
+          void load(false).catch(() => {});
+        }, delay);
+      }
+    
       async function load(refresh = false) {
+        if (disposed) return;
         const seq = ++loadSeq;
         const current = state.getSnapshot();
+        if (refresh) {
+          clearInventoryTimer();
+          inventoryPollAttempt = 0;
+        }
         if (!current.data) patchState({ status: 'loading', error: null });
         else patchState({ refreshing: true });
         try {
           const res = await fetchJson(`/state${refresh ? '?refresh=1' : ''}`);
-          if (seq < loadSeq) return;
+          if (seq < loadSeq || disposed) return;
           serverRevision = Math.max(serverRevision, res.data.revision);
+          if (res.data.recovery) pendingOptimistic = [];
           patchState({
-            status: 'ready', data: applyPendingOptimistic(res.data), error: null,
+            status: 'ready', data: res.data.recovery ? res.data : applyPendingOptimistic(res.data), error: null,
             lastLoadedAt: Date.now(), refreshing: false,
           });
+          scheduleInventoryPoll();
         } catch (error) {
-          if (seq < loadSeq) return;
-          patchState({ status: state.getSnapshot().data ? 'ready' : 'error', error: String(error?.message ?? error), refreshing: false });
+          if (seq < loadSeq || disposed) return;
+          const data = state.getSnapshot().data;
+          patchState({ status: data ? 'ready' : 'error', error: String(error?.message ?? error), refreshing: false });
+          const status = data?.inventory?.status;
+          if (status === 'pending' || status === 'refreshing') scheduleInventoryPoll();
           throw error;
         }
       }
     
+      /** Keep polling while a mounted panel or dialog is actually watching the inventory. */
+      function watchInventory() {
+        if (disposed) return () => {};
+        inventoryWatchers += 1;
+        if (inventoryWatchers === 1) inventoryPollAttempt = 0;
+        scheduleInventoryPoll();
+        return () => {
+          if (disposed) return;
+          inventoryWatchers = Math.max(0, inventoryWatchers - 1);
+          if (inventoryWatchers === 0) {
+            clearInventoryTimer();
+            inventoryPollAttempt = 0;
+          }
+        };
+      }
+    
+      function dispose() {
+        disposed = true;
+        inventoryWatchers = 0;
+        clearInventoryTimer();
+        loadSeq += 1;
+      }
+    
       /** Enqueue an action strictly one at a time; counts pending from enqueue and replays optimistic previews. */
       function mutate(payload, optimistic, { quiet = false } = {}) {
+        const recovery = state.getSnapshot().data?.recovery;
+        if (recovery) {
+          const error = new Error(recovery.message || '配置需要恢复，已停止写入');
+          error.code = 'RECOVERY_REQUIRED';
+          if (!quiet) patchState({ saveError: { message: error.message, payload, optimistic } });
+          return Promise.resolve(undefined);
+        }
         const entry = { optimistic };
         if (optimistic) pendingOptimistic.push(entry);
     
@@ -752,7 +851,11 @@ window.__ModuleLoader__.load({
                 && [...currentDraft.disabledIds].sort().join('\n') === [...(payload.disabledIds ?? [])].sort().join('\n'));
               if (stillSubmitted) clearPresetDraft(payload.presetId);
             }
-            if (res.data) patchState({ data: applyPendingOptimistic(res.data) });
+            if (res.data) {
+              if (res.data.recovery) pendingOptimistic = [];
+              patchState({ data: res.data.recovery ? res.data : applyPendingOptimistic(res.data) });
+              scheduleInventoryPoll();
+            }
             if (res.warning && !quiet) showToast(res.warning, 'warn');
             return res.result ?? null;
           } catch (error) {
@@ -792,6 +895,25 @@ window.__ModuleLoader__.load({
     
       function exportUrl() {
         return apiUrl('/export');
+      }
+    
+      function recoveryUrl(kind) {
+        return apiUrl(`/recovery/${kind === 'backup' ? 'backup' : 'original'}`);
+      }
+    
+      async function recoveryAction(action) {
+        try {
+          const res = await fetchJson(`/recovery/${action === 'restore' ? 'restore' : 'retry'}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          });
+          if (res.data?.revision) serverRevision = Math.max(serverRevision, res.data.revision);
+          if (res.data) patchState({ data: res.data, saveError: null });
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, message: String(error?.message ?? error) };
+        }
       }
     
       function openDialog(workspaceId, label, path) {
@@ -857,9 +979,12 @@ window.__ModuleLoader__.load({
       }
     
       return {
-        dialog, state, load, mutate, exportUrl,
+        dialog, state, load, mutate, exportUrl, recoveryUrl,
+        restoreBackup: () => recoveryAction('restore'),
+        retryLoad: () => recoveryAction('retry'),
         openDialog, closeDialog, openMainPanel, actions, batchOwnership,
         showToast, dismissToast, setPresetDraft, clearPresetDraft,
+        watchInventory, dispose,
         retryLast: () => {
           const failed = state.getSnapshot().saveError;
           if (!failed?.payload) return Promise.resolve();
@@ -873,7 +998,7 @@ window.__ModuleLoader__.load({
     };
     __modules["src/client/modal.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Modal, Badge, LoadingBlock, Dropdown, ConfirmDialog } = require("src/client/common.js");
+    const { h, Modal, Badge, LoadingBlock, Dropdown, ConfirmDialog, InventoryNotice } = require("src/client/common.js");
     const { ObjectSwitches } = require("src/client/object-editor.js");
     const { PresetCreateModal } = require("src/client/preset-modal.js");
     const { resolveDirPolicy, normaliseDir, isAncestorDir } = require("lib/policy.mjs");
@@ -889,6 +1014,7 @@ window.__ModuleLoader__.load({
       const data = view.data;
       const close = controller.closeDialog;
       const modalTitle = `${t('modalTitle')} · ${request.label || ''}`;
+      React.useEffect(() => controller.watchInventory(), [controller]);
       const [confirmPresetId, setConfirmPresetId] = React.useState(null);
       const [createOpen, setCreateOpen] = React.useState(false);
     
@@ -899,6 +1025,11 @@ window.__ModuleLoader__.load({
             error: view.status === 'error' ? view.error : null,
             onRetry: () => controller.load(false).catch(() => {}), retryLabel: t('retry'),
           }),
+        );
+      }
+      if (!data.plan) {
+        return h(Modal, { title: modalTitle, closeLabel: t('close'), onClose: close },
+          h(InventoryNotice, { data, controller, t, busy: view.refreshing, error: view.error }),
         );
       }
     
@@ -980,6 +1111,7 @@ window.__ModuleLoader__.load({
     
       return h(React.Fragment, null,
         h(Modal, { title: modalTitle, subtitle: dir, closeLabel: t('close'), onClose: close, footer },
+          h(InventoryNotice, { data, controller, t, busy: view.refreshing, error: view.error }),
           h('div', { className: 'fw-toolbar' },
             ruleBadge,
             approxTokens > 0 ? h('span', { className: 'fw-muted', style: { fontSize: 12 } }, `${t('approxSave')} ≈ ${approxTokens} tokens/轮`) : null,
@@ -1057,7 +1189,7 @@ window.__ModuleLoader__.load({
     };
     __modules["src/client/main-panel.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Switch, Badge, LoadingBlock, ConfirmDialog, Dropdown } = require("src/client/common.js");
+    const { h, Switch, Badge, LoadingBlock, ConfirmDialog, Dropdown, InventoryNotice } = require("src/client/common.js");
     const { ObjectSwitches } = require("src/client/object-editor.js");
     const { PresetCreateModal } = require("src/client/preset-modal.js");
     const { GroupsTab } = require("src/client/groups-panel.js");
@@ -1066,9 +1198,12 @@ window.__ModuleLoader__.load({
     
     function MainPanel({ controller, t }) {
       const view = React.useSyncExternalStore(controller.state.subscribe, controller.state.getSnapshot);
+      React.useEffect(() => controller.watchInventory(), [controller]);
       React.useEffect(() => {
         if (!view.data && view.status === 'idle') controller.load(false).catch(() => {});
       }, [controller, view.data, view.status]);
+      const inventory = view.data?.inventory;
+      const hasPlanNotice = Boolean(view.data?.plan) && (view.refreshing || inventory?.status === 'refreshing' || inventory?.stale);
     
       const tabs = [
         ['presets', t('presets.title')],
@@ -1098,7 +1233,7 @@ window.__ModuleLoader__.load({
               h('button', {
                 type: 'button', className: 'fw-btn fw-btn-sm', disabled: view.refreshing,
                 onClick: () => controller.load(true).catch(() => {}),
-              }, t('refresh')),
+              }, view.refreshing ? t('inventory.refreshingShort') : t('refresh')),
             ),
           ),
         ),
@@ -1111,7 +1246,8 @@ window.__ModuleLoader__.load({
           }, label)),
         ),
         h('div', { className: 'fw-page-body', role: 'tabpanel', id: `fw-panel-${view.mainTab}`, 'aria-labelledby': `fw-tab-${view.mainTab}` },
-          view.error && view.data ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert', style: { marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
+          hasPlanNotice ? h('div', { style: { marginBottom: 10 } }, h(InventoryNotice, { data: view.data, controller, t, busy: view.refreshing })) : null,
+          view.error && view.data?.plan ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert', style: { marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
             h('span', null, view.error),
             h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.load(true).catch(() => {}) }, t('retry')),
           ) : null,
@@ -1125,8 +1261,8 @@ window.__ModuleLoader__.load({
             onRetry: () => controller.load(false).catch(() => {}), retryLabel: t('retry'),
           }) : null,
           view.data && view.mainTab === 'presets' ? h(PresetsTab, { data: view.data, view, controller, t }) : null,
-          view.data && view.mainTab === 'groups' ? h(GroupsTab, { data: view.data, controller, t }) : null,
-          view.data && view.mainTab === 'diag' ? h(DiagnosticsTab, { data: view.data, controller, t }) : null,
+          view.data && view.mainTab === 'groups' ? h(GroupsTab, { data: view.data, controller, t, busy: view.refreshing, error: view.error }) : null,
+          view.data && view.mainTab === 'diag' ? h(DiagnosticsTab, { data: view.data, controller, t, busy: view.refreshing, error: view.error }) : null,
         ),
       );
     }
@@ -1146,6 +1282,7 @@ window.__ModuleLoader__.load({
       const selectedId = view.selectedPresetId ?? data.presets[0]?.id ?? null;
       const selected = data.presets.find((p) => p.id === selectedId) ?? data.presets[0] ?? null;
       const drafts = view.presetDrafts ?? {};
+      const hasPlan = Boolean(data.plan);
     
       const draftFor = (p) => drafts[p.id] ?? { name: p.name, disabledIds: p.disabledIds };
       const dirtyFor = (p) => isDraftDirty(draftFor(p), p);
@@ -1177,7 +1314,7 @@ window.__ModuleLoader__.load({
                         p.name,
                         dirty ? h(Badge, { tone: 'warn', style: { marginLeft: 6 } }, t('unsaved')) : null,
                       ),
-                      h('div', { className: 'fw-muted', style: { fontSize: 12 } }, `${p.disabledIds.length} ${t('itemsUnit')}`),
+                      h('div', { className: 'fw-muted', style: { fontSize: 12 } }, `${p.disabledIds.length} ${hasPlan ? t('itemsUnit') : t('inventory.savedRecords')}`),
                     ),
                     h(Badge, { tone: 'muted', title: t('presets.boundDirs') }, String(boundCount)),
                   );
@@ -1193,7 +1330,7 @@ window.__ModuleLoader__.load({
             onCopyAsNew: () => setCreateModal({
               initialSource: 'copy', initialSourceId: selected.id, defaultName: `${selected.name} ${t('presets.copySuffix')}`,
             }),
-            data, controller, t,
+            data, controller, t, busy: view.refreshing, error: view.error,
           }) : h('div', { className: 'fw-card fw-card-body fw-muted' }, t('presets.selectHintRight')),
         ),
         createModal ? h(PresetCreateModal, {
@@ -1204,7 +1341,7 @@ window.__ModuleLoader__.load({
       );
     }
     
-    function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAsNew, data, controller, t }) {
+    function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAsNew, data, controller, t, busy = false, error = null }) {
       const [confirmDelete, setConfirmDelete] = React.useState(false);
       const [bindDir, setBindDir] = React.useState('');
     
@@ -1297,21 +1434,23 @@ window.__ModuleLoader__.load({
           ),
         ),
     
-        h('div', { className: 'fw-card' },
-          h('div', { className: 'fw-card-body' },
-            h(ObjectSwitches, {
-              data,
-              disabledIds: draftIds,
-              onToggleObject: toggleDraft,
-              onGroupBatch: toggleGroupDraft,
-              t,
-              showGroupSwitch: true,
-              groupSwitchTitle: t('presets.groupDraftHint'),
-              initialView: 'group',
-              filterLabelKey: 'filter.onlyDisabled',
-            }),
-          ),
-        ),
+        data.plan
+          ? h('div', { className: 'fw-card' },
+              h('div', { className: 'fw-card-body' },
+                h(ObjectSwitches, {
+                  data,
+                  disabledIds: draftIds,
+                  onToggleObject: toggleDraft,
+                  onGroupBatch: toggleGroupDraft,
+                  t,
+                  showGroupSwitch: true,
+                  groupSwitchTitle: t('presets.groupDraftHint'),
+                  initialView: 'group',
+                  filterLabelKey: 'filter.onlyDisabled',
+                }),
+              ),
+            )
+          : h(InventoryNotice, { data, controller, t, busy, error }),
     
         confirmDelete ? h(ConfirmDialog, {
           title: t('presets.deleteConfirmTitle'),
@@ -1364,6 +1503,16 @@ window.__ModuleLoader__.load({
       updatedAt: '更新于',
       create: '创建',
       confirm: '确认',
+    
+      inventory: {
+        loading: '正在整理本机插件与技能清单…',
+        pendingHint: '已保存的分组、预设和工作区规则都在，清单完成后会自动显示。',
+        updating: '正在更新管理清单，当前显示上一次完整结果；已保存的配置不会丢失。',
+        incomplete: '本次清单更新未完成，当前显示上一次完整结果。',
+        failed: '管理清单采集失败，暂时无法显示规则明细；已保存的配置未受影响。',
+        savedRecords: '条已保存禁用项',
+        refreshingShort: '刷新中…',
+      },
     
       ruleSourceNone: '默认全部启用',
       ruleSourceCustom: '自定义规则',
@@ -1546,6 +1695,17 @@ window.__ModuleLoader__.load({
         logs: '最近警告与错误记录',
         noLogs: '暂无异常记录',
         loadBackup: '检测到原配置文件损坏并已备份原文件',
+        recoveryTitle: '配置需要恢复，已停止写入',
+        recoveryHint: '普通修改和自动迁移已暂停，原文件没有被重置。可以下载原文件排查、重新读取校验，或用已保留的备份恢复；恢复前会再次备份当前文件。',
+        recoveryBackupPath: '备份文件',
+        recoveryOriginalDownload: '下载原文件',
+        recoveryBackupDownload: '下载迁移备份',
+        recoveryRetry: '重新读取并校验',
+        recoveryRestore: '从备份恢复',
+        recoveryRestoreConfirmTitle: '从备份恢复配置？',
+        recoveryRestoreConfirmBody: '将用备份替换当前配置文件。恢复前会再次备份当前文件；只有恢复后的文件重新读取并校验成功，才会解除写入封锁。',
+        recoveryRestoreSuccess: '已恢复并校验配置，写入已解除封锁',
+        recoveryRetrySuccess: '配置校验通过，写入已解除封锁',
         showMore: '显示更多',
         showAll: '显示全部',
       },
@@ -1572,6 +1732,16 @@ window.__ModuleLoader__.load({
       updatedAt: 'Updated',
       create: 'Create',
       confirm: 'Confirm',
+    
+      inventory: {
+        loading: 'Building the local plugin and skill inventory…',
+        pendingHint: 'Your saved groups, presets and workspace rules are intact and will appear when the inventory is ready.',
+        updating: 'Refreshing the management inventory. Showing the last complete result; saved settings are safe.',
+        incomplete: 'This inventory refresh did not complete. Showing the last complete result.',
+        failed: 'The management inventory could not be collected, so rule details are unavailable. Saved settings are unaffected.',
+        savedRecords: 'saved disabled items',
+        refreshingShort: 'Refreshing…',
+      },
     
       ruleSourceNone: 'All enabled by default',
       ruleSourceCustom: 'Custom rule',
@@ -1753,7 +1923,18 @@ window.__ModuleLoader__.load({
         agentTool: 'Allow model to call read-only tool focused_workspaces (model can inspect rules, never edit them)',
         logs: 'Recent warnings & errors',
         noLogs: 'No issues recorded',
-        loadBackup: 'A corrupt config file was backed up before starting fresh',
+        loadBackup: 'The original config file failed validation and was backed up',
+        recoveryTitle: 'Configuration needs recovery; writes are stopped',
+        recoveryHint: 'Normal edits and automatic migration are paused, and the original file has not been reset. Download the original for inspection, re-read and validate it, or restore the retained backup. The current file is backed up again before restoring.',
+        recoveryBackupPath: 'Backup file',
+        recoveryOriginalDownload: 'Download original',
+        recoveryBackupDownload: 'Download migration backup',
+        recoveryRetry: 'Re-read and validate',
+        recoveryRestore: 'Restore from backup',
+        recoveryRestoreConfirmTitle: 'Restore configuration from backup?',
+        recoveryRestoreConfirmBody: 'The backup will replace the current config file. The current file is backed up again first, and writes stay locked until the restored file is re-read and validated successfully.',
+        recoveryRestoreSuccess: 'Configuration restored and validated; writes are unlocked',
+        recoveryRetrySuccess: 'Configuration validated; writes are unlocked',
         showMore: 'Show more',
         showAll: 'Show all',
       },
@@ -2109,59 +2290,121 @@ window.__ModuleLoader__.load({
     }
     
     /**
-     * Field-isolated validation: one malformed entry is dropped or repaired without
-     * discarding unrelated rules, presets or groups. Dangling preset references become
-     * custom rules with an empty list so preset bindings never silently act on nothing.
+     * Field-isolated validation. When `issues` is supplied, every lossy drop or repair is
+     * reported so the Host store can lock writes instead of persisting a normalised subset.
      */
-    function normaliseStore(raw) {
+    function normaliseStore(raw, issues) {
+      const issue = (message) => { if (Array.isArray(issues)) issues.push(message); };
       const out = emptyStore();
-      if (!raw || typeof raw !== 'object') return out;
-      if (typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 1) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        issue('配置根必须是对象');
+        return out;
+      }
+      if (raw.version !== STORE_VERSION) issue(`不支持的配置版本：${String(raw.version)}`);
+      const topKeys = new Set(['version', 'revision', 'settings', 'rules', 'presets', 'groups', 'standaloneItems', 'assignments', 'links']);
+      for (const key of Object.keys(raw)) if (!topKeys.has(key)) issue(`存在未知顶层字段：${key}`);
+      if (raw.revision !== undefined && !(typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 1)) {
+        issue('revision 格式不合法');
+      } else if (typeof raw.revision === 'number') {
         out.revision = raw.revision;
       }
-      if (raw.settings && typeof raw.settings === 'object') {
-        if (typeof raw.settings.agentTool === 'boolean') out.settings.agentTool = raw.settings.agentTool;
+      if (raw.settings !== undefined && (!raw.settings || typeof raw.settings !== 'object' || Array.isArray(raw.settings))) {
+        issue('settings 格式不合法');
+      } else if (raw.settings && typeof raw.settings === 'object') {
+        for (const key of Object.keys(raw.settings)) if (key !== 'agentTool') issue(`settings 中存在未知字段：${key}`);
+        if (raw.settings.agentTool !== undefined && typeof raw.settings.agentTool !== 'boolean') issue('settings.agentTool 格式不合法');
+        else if (typeof raw.settings.agentTool === 'boolean') out.settings.agentTool = raw.settings.agentTool;
       }
     
+      if (raw.presets !== undefined && !Array.isArray(raw.presets)) issue('presets 格式不合法');
       if (Array.isArray(raw.presets)) {
         const seen = new Set();
         for (const entry of raw.presets) {
-          if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id.trim()) continue;
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
+            issue('预设有格式不合法的条目');
+            continue;
+          }
           const id = entry.id.trim();
-          if (seen.has(id)) continue;
+          if (seen.has(id)) {
+            issue(`预设 id 重复：${id}`);
+            continue;
+          }
           seen.add(id);
+          const presetKeys = new Set(['id', 'name', 'disabledIds']);
+          for (const key of Object.keys(entry)) if (!presetKeys.has(key)) issue(`预设“${id}”存在未知字段：${key}`);
+          if (entry.name !== undefined && (typeof entry.name !== 'string' || !entry.name.trim())) issue(`预设“${id}”的名称不合法`);
+          if (entry.disabledIds !== undefined && !Array.isArray(entry.disabledIds)) issue(`预设“${id}”的 disabledIds 格式不合法`);
+          for (const item of Array.isArray(entry.disabledIds) ? entry.disabledIds : []) {
+            if (typeof item !== 'string' || !isStorableTopId(item.trim())) issue(`预设“${id}”含有不合法的禁用项`);
+          }
           const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id;
           out.presets.push({ id, name, disabledIds: uniqueSorted(entry.disabledIds, isStorableTopId) });
         }
       }
     
       const presetIds = new Set(out.presets.map((p) => p.id));
+      if (raw.rules !== undefined && (!raw.rules || typeof raw.rules !== 'object' || Array.isArray(raw.rules))) issue('rules 格式不合法');
       if (raw.rules && typeof raw.rules === 'object' && !Array.isArray(raw.rules)) {
+        const seenKeys = new Set();
         for (const [rawKey, entry] of Object.entries(raw.rules)) {
           const key = normaliseDir(rawKey);
-          if (!key || !entry || typeof entry !== 'object') continue;
+          if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            issue('工作区规则有格式不合法的条目');
+            continue;
+          }
+          if (seenKeys.has(key)) {
+            issue(`多个规则键指向同一目录：${key}`);
+            continue;
+          }
+          seenKeys.add(key);
           if (entry.kind === 'preset' && typeof entry.presetId === 'string') {
+            for (const field of Object.keys(entry)) if (field !== 'kind' && field !== 'presetId') issue(`规则“${key}”存在未知字段：${field}`);
+            if (!presetIds.has(entry.presetId)) issue(`规则“${key}”引用了不存在的预设`);
             out.rules[key] = presetIds.has(entry.presetId)
               ? { kind: 'preset', presetId: entry.presetId }
               : { kind: 'custom', disabledIds: [] };
           } else if (entry.kind === 'custom') {
+            for (const field of Object.keys(entry)) if (field !== 'kind' && field !== 'disabledIds') issue(`规则“${key}”存在未知字段：${field}`);
+            if (!Array.isArray(entry.disabledIds)) issue(`规则“${key}”的 disabledIds 格式不合法`);
+            for (const item of Array.isArray(entry.disabledIds) ? entry.disabledIds : []) {
+              if (typeof item !== 'string' || !isStorableTopId(item.trim())) issue(`规则“${key}”含有不合法的禁用项`);
+            }
             out.rules[key] = { kind: 'custom', disabledIds: uniqueSorted(entry.disabledIds, isStorableTopId) };
+          } else {
+            issue(`规则“${key}”格式不合法`);
           }
-          // Unrecognised shapes are skipped rather than guessed into a rule.
         }
       }
     
+      if (raw.groups !== undefined && !Array.isArray(raw.groups)) issue('groups 格式不合法');
       if (Array.isArray(raw.groups)) {
         const seen = new Set();
         const memberOwner = new Set();
         raw.groups.forEach((entry, index) => {
-          if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id.trim()) return;
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
+            issue('分组有格式不合法的条目');
+            return;
+          }
           const id = entry.id.trim();
-          if (seen.has(id)) return;
+          if (seen.has(id)) {
+            issue(`分组 id 重复：${id}`);
+            return;
+          }
           seen.add(id);
+          const groupKeys = new Set(['id', 'name', 'memberIds', 'order']);
+          for (const key of Object.keys(entry)) if (!groupKeys.has(key)) issue(`分组“${id}”存在未知字段：${key}`);
+          if (entry.name !== undefined && (typeof entry.name !== 'string' || !entry.name.trim())) issue(`分组“${id}”的名称不合法`);
+          if (entry.memberIds !== undefined && !Array.isArray(entry.memberIds)) issue(`分组“${id}”的 memberIds 格式不合法`);
+          for (const item of Array.isArray(entry.memberIds) ? entry.memberIds : []) {
+            if (typeof item !== 'string' || !isStorableTopId(item.trim())) issue(`分组“${id}”含有不合法的成员`);
+          }
+          if (entry.order !== undefined && !(typeof entry.order === 'number' && Number.isFinite(entry.order))) issue(`分组“${id}”的排序值不合法`);
           const memberIds = uniqueSorted(entry.memberIds, isStorableTopId).filter((member) => {
             // Single custom-group membership per top object (first group wins on read).
-            if (memberOwner.has(member)) return false;
+            if (memberOwner.has(member)) {
+              issue(`成员“${member}”同时出现在多个分组`);
+              return false;
+            }
             memberOwner.add(member);
             return true;
           });
@@ -2172,26 +2415,43 @@ window.__ModuleLoader__.load({
         out.groups.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
       }
     
+      if (raw.standaloneItems !== undefined && !Array.isArray(raw.standaloneItems)) issue('standaloneItems 格式不合法');
+      for (const item of Array.isArray(raw.standaloneItems) ? raw.standaloneItems : []) {
+        if (typeof item !== 'string' || !isItemId(item.trim()) || PROTECTED_ITEM_IDS.has(item.trim())) issue('standaloneItems 含有不合法的成员');
+      }
       out.standaloneItems = uniqueSorted(raw.standaloneItems, isItemId).filter((id) => !PROTECTED_ITEM_IDS.has(id));
     
+      if (raw.assignments !== undefined && (!raw.assignments || typeof raw.assignments !== 'object' || Array.isArray(raw.assignments))) issue('assignments 格式不合法');
       if (raw.assignments && typeof raw.assignments === 'object' && !Array.isArray(raw.assignments)) {
         for (const [key, value] of Object.entries(raw.assignments)) {
-          if (!isItemId(key) || typeof value !== 'string') continue;
-          if (value === 'none' || isOwnerTopId(value)) out.assignments[key] = value;
+          if (!isItemId(key) || typeof value !== 'string' || !(value === 'none' || isOwnerTopId(value))) {
+            issue('assignments 含有不合法的归属记录');
+            continue;
+          }
+          out.assignments[key] = value;
         }
       }
     
+      if (raw.links !== undefined && (!raw.links || typeof raw.links !== 'object' || Array.isArray(raw.links))) issue('links 格式不合法');
       if (raw.links && typeof raw.links === 'object' && !Array.isArray(raw.links)) {
         for (const [key, value] of Object.entries(raw.links)) {
-          if (typeof key !== 'string' || typeof value !== 'string') continue;
-          if (!/^(mcp|skill):.+$/.test(key)) continue;
-          if (value === 'independent' || value.startsWith('bundle:')) out.links[key] = value;
+          if (typeof key !== 'string' || typeof value !== 'string'
+            || !/^(mcp|skill):.+$/.test(key) || !(value === 'independent' || value.startsWith('bundle:'))) {
+            issue('links 含有不合法的关联记录');
+            continue;
+          }
+          out.links[key] = value;
         }
       }
     
       // An item cannot be both explicitly standalone and assigned to an owner.
       const standalone = new Set(out.standaloneItems);
-      for (const key of Object.keys(out.assignments)) if (standalone.has(key)) delete out.assignments[key];
+      for (const key of Object.keys(out.assignments)) {
+        if (standalone.has(key)) {
+          issue(`独立项“${key}”同时存在手动归属`);
+          delete out.assignments[key];
+        }
+      }
       return out;
     }
     
@@ -3027,7 +3287,7 @@ window.__ModuleLoader__.load({
     };
     __modules["src/client/groups-panel.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Badge, Dropdown, NamePromptModal, ConfirmDialog, SearchBar, SkillItemsList } = require("src/client/common.js");
+    const { h, Badge, Dropdown, NamePromptModal, ConfirmDialog, SearchBar, SkillItemsList, InventoryNotice } = require("src/client/common.js");
     const { countSummary } = require("src/client/object-editor.js");
     
     const DRAG_MIME = 'application/x-focused-workspaces';
@@ -3045,7 +3305,7 @@ window.__ModuleLoader__.load({
       e.dataTransfer.effectAllowed = 'move';
     }
     
-    function GroupsTab({ data, controller, t }) {
+    function GroupsTab({ data, controller, t, busy = false, error = null }) {
       const [groupQuery, setGroupQuery] = React.useState('');
       const [poolQuery, setPoolQuery] = React.useState('');
       const [openMap, setOpenMap] = React.useState({});
@@ -3053,6 +3313,13 @@ window.__ModuleLoader__.load({
       const [dragTarget, setDragTarget] = React.useState(null);
       const [poolLimit, setPoolLimit] = React.useState(100);
       const [modal, setModal] = React.useState(null); // { type:'create'|'rename'|'delete', group? }
+    
+      if (!data.plan) {
+        return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('groupsPage.subtitle')),
+          h(InventoryNotice, { data, controller, t, busy, error }),
+        );
+      }
     
       const objects = (data.plan?.objects ?? []).filter((o) => !o.missing);
       const byId = new Map(objects.map((o) => [o.id, o]));
@@ -3340,7 +3607,7 @@ window.__ModuleLoader__.load({
     };
     __modules["src/client/diag-panel.js"] = function(exports, require) {
     const React = require("react");
-    const { h, Section, Badge, Dropdown, Switch } = require("src/client/common.js");
+    const { h, Section, Badge, Dropdown, Switch, InventoryNotice, ConfirmDialog } = require("src/client/common.js");
     const { parseItemId, isOwnerTopId } = require("lib/policy.mjs");
     
     function ownerOptions(objects, t, { includeAuto = false } = {}) {
@@ -3379,15 +3646,19 @@ window.__ModuleLoader__.load({
       return t('ruleSourceNone');
     }
     
-    function DiagnosticsTab({ data, controller, t }) {
+    function DiagnosticsTab({ data, controller, t, busy = false, error = null }) {
       const manualCount = Object.keys(data.assignments ?? {}).length + (data.standaloneItems ?? []).length;
+      const hasPlan = Boolean(data.plan);
     
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-        data.loadBackupPath ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, `${t('diag.loadBackup')}：${data.loadBackupPath}`) : null,
+        data.recovery ? h(RecoveryCard, { data, controller, t }) : null,
+        !data.recovery && data.loadBackupPath ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, `${t('diag.loadBackup')}：${data.loadBackupPath}`) : null,
         h('div', { className: 'fw-banner fw-banner-info' }, t('diag.globalScopeHint')),
-        h(UnassignedCard, { data, controller, t }),
-        h(ManualCorrectionsCard, { data, controller, t, manualCount }),
-        h(LinksCard, { data, controller, t }),
+        hasPlan ? h(React.Fragment, null,
+          h(UnassignedCard, { data, controller, t }),
+          h(ManualCorrectionsCard, { data, controller, t, manualCount }),
+          h(LinksCard, { data, controller, t }),
+        ) : h(InventoryNotice, { data, controller, t, busy, error }),
         h('div', { className: 'fw-card' },
           h('div', { style: { padding: '4px 12px 12px' } },
             h(Section, {
@@ -3397,6 +3668,51 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
+      );
+    }
+    
+    function RecoveryCard({ data, controller, t }) {
+      const recovery = data.recovery;
+      const [busy, setBusy] = React.useState(false);
+      const [confirming, setConfirming] = React.useState(false);
+    
+      const run = async (method, successText) => {
+        if (busy) return;
+        setBusy(true);
+        try {
+          const res = await controller[method]();
+          if (res.ok) controller.showToast(successText, 'ok');
+          else controller.showToast(res.message, 'error');
+        } finally {
+          setBusy(false);
+          setConfirming(false);
+        }
+      };
+    
+      return h('div', { className: 'fw-card', role: 'alert', 'data-recovery-code': recovery.code },
+        h('div', { className: 'fw-card-head' }, t('diag.recoveryTitle')),
+        h('div', { className: 'fw-card-body', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { className: 'fw-error-text' }, recovery.message),
+          h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.recoveryHint')),
+          h('div', { className: 'fw-muted fw-mono', style: { overflowWrap: 'anywhere', fontSize: 12 } }, `${t('diag.storagePath')}: ${recovery.storePath || data.storePath}`),
+          recovery.backupPath ? h('div', { className: 'fw-muted fw-mono', style: { overflowWrap: 'anywhere', fontSize: 12 } }, `${t('diag.recoveryBackupPath')}: ${recovery.backupPath}`) : null,
+          h('div', { className: 'fw-row-inline' },
+            recovery.rawAvailable === false ? null : h('a', { className: 'fw-btn fw-btn-sm', href: controller.recoveryUrl('original'), download: true }, t('diag.recoveryOriginalDownload')),
+            recovery.backupPath ? h('a', { className: 'fw-btn fw-btn-sm', href: controller.recoveryUrl('backup'), download: true }, t('diag.recoveryBackupDownload')) : null,
+            h('button', { type: 'button', className: 'fw-btn fw-btn-sm', disabled: busy, onClick: () => { void run('retryLoad', t('diag.recoveryRetrySuccess')); } }, t('diag.recoveryRetry')),
+            recovery.backupPath ? h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-danger-solid', disabled: busy, onClick: () => setConfirming(true) }, t('diag.recoveryRestore')) : null,
+          ),
+        ),
+        confirming ? h(ConfirmDialog, {
+          title: t('diag.recoveryRestoreConfirmTitle'),
+          body: t('diag.recoveryRestoreConfirmBody'),
+          confirmLabel: t('diag.recoveryRestore'),
+          cancelLabel: t('cancel'),
+          danger: true,
+          onConfirm: () => { void run('restoreBackup', t('diag.recoveryRestoreSuccess')); },
+          onCancel: () => setConfirming(false),
+          t,
+        }) : null,
       );
     }
     

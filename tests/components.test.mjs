@@ -539,3 +539,157 @@ test('search expands manually collapsed groups in modal and IME composing Enter 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(mutateCalls.length, 0, 'Enter during IME composition does not submit group creation');
 });
+
+test('unfinished inventory shows loading or failure states instead of empty counts, while stale results stay visible with a warning', async () => {
+  buildClient();
+  const code = readFileSync(resolve(root, 'client.js'), 'utf8');
+  const hookRt = createHookRuntime();
+  let factory = null;
+  let s = createPreset(emptyStore(), { name: '代码专注', disabledIds: ['bundle:ponytail'] }).store;
+  const g = createGroup(s, '开发组');
+  s = moveMemberToGroup(g.store, 'mcp:photoshop', g.group.id);
+  const readyData = makeServerData(s);
+  const pendingData = { ...readyData, plan: null, inventory: { status: 'pending', stale: true, warnings: [] } };
+  let currentData = pendingData;
+  const fetchMock = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, data: currentData }) });
+
+  const context = vm.createContext({
+    window: { __ModuleLoader__: { load(def) { if (def.id === 'dsh-focused-workspaces') factory = def.factory; } } },
+    console: { warn() {}, error() {} },
+    document: { baseURI: 'http://127.0.0.1:63622/', addEventListener() {}, removeEventListener() {} },
+    HTMLElement: class {},
+    URL, setTimeout, clearTimeout, fetch: fetchMock,
+  });
+  vm.runInContext(code, context);
+  const plugin = factory((id) => (id === 'react' ? hookRt.ReactShim : id === 'react-dom' ? { createPortal: (n) => n } : {}));
+  const registrations = new Map();
+  const ctx = {
+    locale: { register() { return () => {}; }, bind() { return (k) => flatZh[k] ?? k; } },
+    slots: {
+      inject(name, cb) { cb(); },
+      register(opts, comp) { registrations.set(`${opts.name}|${opts.id ?? opts.key}`, { opts, comp }); return () => {}; },
+    },
+    effect(fn) { fn(); return () => {}; },
+    inject(deps, cb) { cb(ctx); },
+    contextMenus: { register() { return () => {}; } },
+    get() { return undefined; },
+  };
+  plugin.apply(ctx);
+  const t = (key) => flatZh[key] ?? key;
+  const overlay = registrations.get('shell.overlay|dsh-focused-workspaces');
+  const controller = overlay.opts.inject().controller;
+  await controller.load(true);
+  controller.openDialog('ws-1', '本项目', 'D:\\DSH Workspaces\\dsh-focused-workspaces');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const modalTree = hookRt.expand(hookRt.ReactShim.createElement(overlay.comp, { ...overlay.opts.inject(), t }));
+  const modalText = hookRt.textOf(modalTree);
+  assert.ok(modalText.includes('正在整理本机插件与技能清单…'));
+  assert.ok(modalText.includes('已保存的分组、预设和工作区规则都在'));
+  assert.ok(!modalText.includes('暂无成员'), 'pending dialog never claims saved group members are empty');
+  assert.ok(!modalText.includes('当前分区没有符合条件的对象'));
+  assert.equal(hookRt.collect(modalTree, (n) => n.props?.role === 'switch').length, 0, 'pending dialog does not render switches for unresolved objects');
+
+  const main = registrations.get('main|focused-workspaces');
+  const mcontroller = main.opts.inject().controller;
+  const renderMain = (mainTab, data) => {
+    mcontroller.state.set({ ...mcontroller.state.getSnapshot(), mainTab, data, status: 'ready', refreshing: false, error: null });
+    return hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  };
+
+  for (const tab of ['presets', 'groups', 'diag']) {
+    const text = hookRt.textOf(renderMain(tab, pendingData));
+    assert.ok(text.includes('正在整理本机插件与技能清单…'), `${tab} shows the inventory loading notice`);
+    assert.ok(!text.includes('暂无成员'), `${tab} never shows a false empty-group message`);
+    assert.ok(!text.includes('当前分区没有符合条件的对象'), `${tab} never shows a false empty-section message`);
+    assert.ok(!text.includes('0 项') && !text.includes('0/0'), `${tab} never shows false zero counts`);
+  }
+  const pendingPresetText = hookRt.textOf(renderMain('presets', pendingData));
+  assert.ok(pendingPresetText.includes('1 条已保存禁用项'), 'saved preset entries are labelled separately from resolved items');
+
+  const errorData = {
+    ...pendingData,
+    inventory: { status: 'error', stale: true, warnings: ['skills source failed'], error: '管理清单采集不完整' },
+  };
+  const errorTree = renderMain('groups', errorData);
+  const errorText = hookRt.textOf(errorTree);
+  assert.ok(errorText.includes('管理清单采集失败，暂时无法显示规则明细；已保存的配置未受影响。'));
+  assert.ok(errorText.includes('管理清单采集不完整'), 'collection error detail stays available');
+  assert.ok(!errorText.includes('暂无成员'));
+  assert.ok(hookRt.collect(errorTree, (n) => n.type === 'button' && hookRt.textOf(n) === '重试').length >= 1, 'failure state offers retry');
+
+  mcontroller.state.set({ ...mcontroller.state.getSnapshot(), mainTab: 'groups', data: errorData, status: 'ready', refreshing: true, error: null });
+  const retryingText = hookRt.textOf(hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t })));
+  assert.ok(retryingText.includes('正在整理本机插件与技能清单…'), 'manual retry immediately shows the loading state instead of a clickable error card');
+  assert.ok(retryingText.includes('刷新中…'), 'header refresh button reports busy text while waiting');
+  assert.ok(!retryingText.includes('管理清单采集失败'), 'busy retry is not mistaken for a completed failure');
+
+  const staleData = { ...readyData, inventory: { status: 'ready', stale: true, warnings: ['skills source failed'] } };
+  const staleTree = renderMain('presets', staleData);
+  const staleText = hookRt.textOf(staleTree);
+  assert.ok(staleText.includes('本次清单更新未完成，当前显示上一次完整结果。'));
+  assert.ok(hookRt.collect(staleTree, (n) => n.props?.role === 'switch').length > 0, 'last complete objects remain usable with a warning');
+  controller.state.set({ ...controller.state.getSnapshot(), data: staleData, status: 'ready', refreshing: false, error: null });
+  const staleModalText = hookRt.textOf(hookRt.expand(hookRt.ReactShim.createElement(overlay.comp, { ...overlay.opts.inject(), t })));
+  assert.ok(staleModalText.includes('本次清单更新未完成，当前显示上一次完整结果。'), 'workspace dialog also explains when it is showing the previous complete result');
+
+  const refreshingData = { ...readyData, inventory: { status: 'refreshing', stale: false, warnings: [] } };
+  const refreshingText = hookRt.textOf(renderMain('groups', refreshingData));
+  assert.ok(refreshingText.includes('正在更新管理清单，当前显示上一次完整结果；已保存的配置不会丢失。'));
+});
+
+test('recovery card shows the locked error, exact file paths, downloads and recovery actions', () => {
+  buildClient();
+  const code = readFileSync(resolve(root, 'client.js'), 'utf8');
+  const hookRt = createHookRuntime();
+  let factory = null;
+  const context = vm.createContext({
+    window: { __ModuleLoader__: { load(def) { if (def.id === 'dsh-focused-workspaces') factory = def.factory; } } },
+    console: { warn() {}, error() {} },
+    document: { baseURI: 'http://127.0.0.1:1/', addEventListener() {}, removeEventListener() {} },
+    HTMLElement: class {},
+    URL, setTimeout, clearTimeout,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, data: makeServerData(emptyStore()) }) }),
+  });
+  vm.runInContext(code, context);
+  const plugin = factory((id) => (id === 'react' ? hookRt.ReactShim : id === 'react-dom' ? { createPortal: (n) => n } : {}));
+  const registrations = new Map();
+  const ctx = {
+    locale: { register() { return () => {}; }, bind() { return (k) => flatZh[k] ?? k; } },
+    slots: {
+      inject(name, cb) { cb(); },
+      register(opts, comp) { registrations.set(`${opts.name}|${opts.id ?? opts.key}`, { opts, comp }); return () => {}; },
+    },
+    effect(fn) { fn(); return () => {}; },
+    inject(deps, cb) { cb(ctx); },
+    contextMenus: { register() { return () => {}; } },
+    get() { return undefined; },
+  };
+  plugin.apply(ctx);
+  const t = (key) => flatZh[key] ?? key;
+  const main = registrations.get('main|focused-workspaces');
+  const controller = main.opts.inject().controller;
+  const data = {
+    ...makeServerData(emptyStore()),
+    recovery: {
+      code: 'STORE_CORRUPT',
+      message: '配置文件 JSON 损坏，已停止写入',
+      storePath: 'D:\\Recovery\\focused-workspaces.json',
+      backupPath: 'D:\\Recovery\\focused-workspaces.corrupt-1.bak',
+      rawAvailable: true,
+    },
+  };
+  controller.state.set({ ...controller.state.getSnapshot(), mainTab: 'diag', data, status: 'ready', refreshing: false, error: null });
+  const tree = hookRt.expand(hookRt.ReactShim.createElement(main.comp, { ...main.opts.inject(), t }));
+  const text = hookRt.textOf(tree);
+  assert.ok(text.includes('配置需要恢复，已停止写入'));
+  assert.ok(text.includes('配置文件 JSON 损坏，已停止写入'));
+  assert.ok(text.includes('D:\\Recovery\\focused-workspaces.json'));
+  assert.ok(text.includes('D:\\Recovery\\focused-workspaces.corrupt-1.bak'));
+  const links = hookRt.collect(tree, (n) => n.type === 'a').map((n) => n.props.href);
+  assert.ok(links.includes('/focused-workspaces/recovery/original'));
+  assert.ok(links.includes('/focused-workspaces/recovery/backup'));
+  const labels = hookRt.collect(tree, (n) => n.type === 'button').map((n) => hookRt.textOf(n));
+  assert.ok(labels.includes('重新读取并校验'));
+  assert.ok(labels.includes('从备份恢复'));
+});

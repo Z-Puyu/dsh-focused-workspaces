@@ -29,12 +29,13 @@ test('registerRoutes mounts exact auth-required routes and disposer removes all 
   const api = createHttpApi(ctx, { store, runtime, collector: {}, config: {}, onAgentToolToggle() {} });
   const dispose = api.registerRoutes();
 
-  for (const sub of ['/state', '/mutate', '/export']) {
+  const subtests = ['/state', '/mutate', '/export', '/recovery/original', '/recovery/backup', '/recovery/restore', '/recovery/retry'];
+  for (const sub of subtests) {
     const entry = registered.get(`exact:${ROUTE_BASE}${sub}`);
     assert.ok(entry, `exact route ${ROUTE_BASE}${sub} registered`);
     assert.equal(entry.auth, 'required');
   }
-  assert.equal(registered.size, 3, 'only state, mutate and export routes registered');
+  assert.equal(registered.size, subtests.length, 'state, mutate, export and recovery routes registered');
   assert.ok(!registered.has(`exact:${ROUTE_BASE}/migration-preview`));
   dispose();
   assert.equal(registered.size, 0, 'all routes removed on dispose');

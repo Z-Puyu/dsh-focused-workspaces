@@ -1,5 +1,5 @@
 import React from 'react';
-import { h, Modal, Badge, LoadingBlock, Dropdown, ConfirmDialog } from './common.js';
+import { h, Modal, Badge, LoadingBlock, Dropdown, ConfirmDialog, InventoryNotice } from './common.js';
 import { ObjectSwitches } from './object-editor.js';
 import { PresetCreateModal } from './preset-modal.js';
 import { resolveDirPolicy, normaliseDir, isAncestorDir } from '../../lib/policy.mjs';
@@ -15,6 +15,7 @@ function ModalContent({ request, controller, t, selectPanel }) {
   const data = view.data;
   const close = controller.closeDialog;
   const modalTitle = `${t('modalTitle')} · ${request.label || ''}`;
+  React.useEffect(() => controller.watchInventory(), [controller]);
   const [confirmPresetId, setConfirmPresetId] = React.useState(null);
   const [createOpen, setCreateOpen] = React.useState(false);
 
@@ -25,6 +26,11 @@ function ModalContent({ request, controller, t, selectPanel }) {
         error: view.status === 'error' ? view.error : null,
         onRetry: () => controller.load(false).catch(() => {}), retryLabel: t('retry'),
       }),
+    );
+  }
+  if (!data.plan) {
+    return h(Modal, { title: modalTitle, closeLabel: t('close'), onClose: close },
+      h(InventoryNotice, { data, controller, t, busy: view.refreshing, error: view.error }),
     );
   }
 
@@ -106,6 +112,7 @@ function ModalContent({ request, controller, t, selectPanel }) {
 
   return h(React.Fragment, null,
     h(Modal, { title: modalTitle, subtitle: dir, closeLabel: t('close'), onClose: close, footer },
+      h(InventoryNotice, { data, controller, t, busy: view.refreshing, error: view.error }),
       h('div', { className: 'fw-toolbar' },
         ruleBadge,
         approxTokens > 0 ? h('span', { className: 'fw-muted', style: { fontSize: 12 } }, `${t('approxSave')} ≈ ${approxTokens} tokens/轮`) : null,

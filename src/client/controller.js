@@ -64,7 +64,7 @@ const storeOf = (fn) => (data) => {
   return r && typeof r === 'object' && r.store ? r.store : r;
 };
 
-export function createController() {
+export function createController({ pollBaseMs = 500, pollMaxMs = 5000 } = {}) {
   const dialog = createObservable(null);
   const state = createObservable({
     status: 'idle', data: null, error: null, pending: 0, saveError: null, toast: null,
@@ -75,6 +75,10 @@ export function createController() {
   let toastTimer = null;
   let loadSeq = 0;
   let pendingOptimistic = [];
+  let inventoryTimer = null;
+  let inventoryWatchers = 0;
+  let inventoryPollAttempt = 0;
+  let disposed = false;
 
   function patchState(patch) {
     state.set({ ...state.getSnapshot(), ...patch });
@@ -101,28 +105,91 @@ export function createController() {
     return merged;
   }
 
+  function clearInventoryTimer() {
+    if (inventoryTimer) {
+      clearTimeout(inventoryTimer);
+      inventoryTimer = null;
+    }
+  }
+
+  function scheduleInventoryPoll() {
+    if (disposed || inventoryWatchers === 0 || inventoryTimer) return;
+    const status = state.getSnapshot().data?.inventory?.status;
+    if (status !== 'pending' && status !== 'refreshing') {
+      inventoryPollAttempt = 0;
+      return;
+    }
+    const delay = Math.min(pollBaseMs * (2 ** Math.min(inventoryPollAttempt, 4)), pollMaxMs);
+    inventoryPollAttempt += 1;
+    inventoryTimer = setTimeout(() => {
+      inventoryTimer = null;
+      if (disposed || inventoryWatchers === 0) return;
+      void load(false).catch(() => {});
+    }, delay);
+  }
+
   async function load(refresh = false) {
+    if (disposed) return;
     const seq = ++loadSeq;
     const current = state.getSnapshot();
+    if (refresh) {
+      clearInventoryTimer();
+      inventoryPollAttempt = 0;
+    }
     if (!current.data) patchState({ status: 'loading', error: null });
     else patchState({ refreshing: true });
     try {
       const res = await fetchJson(`/state${refresh ? '?refresh=1' : ''}`);
-      if (seq < loadSeq) return;
+      if (seq < loadSeq || disposed) return;
       serverRevision = Math.max(serverRevision, res.data.revision);
+      if (res.data.recovery) pendingOptimistic = [];
       patchState({
-        status: 'ready', data: applyPendingOptimistic(res.data), error: null,
+        status: 'ready', data: res.data.recovery ? res.data : applyPendingOptimistic(res.data), error: null,
         lastLoadedAt: Date.now(), refreshing: false,
       });
+      scheduleInventoryPoll();
     } catch (error) {
-      if (seq < loadSeq) return;
-      patchState({ status: state.getSnapshot().data ? 'ready' : 'error', error: String(error?.message ?? error), refreshing: false });
+      if (seq < loadSeq || disposed) return;
+      const data = state.getSnapshot().data;
+      patchState({ status: data ? 'ready' : 'error', error: String(error?.message ?? error), refreshing: false });
+      const status = data?.inventory?.status;
+      if (status === 'pending' || status === 'refreshing') scheduleInventoryPoll();
       throw error;
     }
   }
 
+  /** Keep polling while a mounted panel or dialog is actually watching the inventory. */
+  function watchInventory() {
+    if (disposed) return () => {};
+    inventoryWatchers += 1;
+    if (inventoryWatchers === 1) inventoryPollAttempt = 0;
+    scheduleInventoryPoll();
+    return () => {
+      if (disposed) return;
+      inventoryWatchers = Math.max(0, inventoryWatchers - 1);
+      if (inventoryWatchers === 0) {
+        clearInventoryTimer();
+        inventoryPollAttempt = 0;
+      }
+    };
+  }
+
+  function dispose() {
+    disposed = true;
+    inventoryWatchers = 0;
+    clearInventoryTimer();
+    loadSeq += 1;
+  }
+
   /** Enqueue an action strictly one at a time; counts pending from enqueue and replays optimistic previews. */
   function mutate(payload, optimistic, { quiet = false } = {}) {
+    const recovery = state.getSnapshot().data?.recovery;
+    if (recovery) {
+      const error = new Error(recovery.message || '配置需要恢复，已停止写入');
+      error.code = 'RECOVERY_REQUIRED';
+      if (!quiet) patchState({ saveError: { message: error.message, payload, optimistic } });
+      return Promise.resolve(undefined);
+    }
     const entry = { optimistic };
     if (optimistic) pendingOptimistic.push(entry);
 
@@ -164,7 +231,11 @@ export function createController() {
             && [...currentDraft.disabledIds].sort().join('\n') === [...(payload.disabledIds ?? [])].sort().join('\n'));
           if (stillSubmitted) clearPresetDraft(payload.presetId);
         }
-        if (res.data) patchState({ data: applyPendingOptimistic(res.data) });
+        if (res.data) {
+          if (res.data.recovery) pendingOptimistic = [];
+          patchState({ data: res.data.recovery ? res.data : applyPendingOptimistic(res.data) });
+          scheduleInventoryPoll();
+        }
         if (res.warning && !quiet) showToast(res.warning, 'warn');
         return res.result ?? null;
       } catch (error) {
@@ -204,6 +275,25 @@ export function createController() {
 
   function exportUrl() {
     return apiUrl('/export');
+  }
+
+  function recoveryUrl(kind) {
+    return apiUrl(`/recovery/${kind === 'backup' ? 'backup' : 'original'}`);
+  }
+
+  async function recoveryAction(action) {
+    try {
+      const res = await fetchJson(`/recovery/${action === 'restore' ? 'restore' : 'retry'}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (res.data?.revision) serverRevision = Math.max(serverRevision, res.data.revision);
+      if (res.data) patchState({ data: res.data, saveError: null });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, message: String(error?.message ?? error) };
+    }
   }
 
   function openDialog(workspaceId, label, path) {
@@ -269,9 +359,12 @@ export function createController() {
   }
 
   return {
-    dialog, state, load, mutate, exportUrl,
+    dialog, state, load, mutate, exportUrl, recoveryUrl,
+    restoreBackup: () => recoveryAction('restore'),
+    retryLoad: () => recoveryAction('retry'),
     openDialog, closeDialog, openMainPanel, actions, batchOwnership,
     showToast, dismissToast, setPresetDraft, clearPresetDraft,
+    watchInventory, dispose,
     retryLast: () => {
       const failed = state.getSnapshot().saveError;
       if (!failed?.payload) return Promise.resolve();

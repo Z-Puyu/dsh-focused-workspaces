@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Store, RevisionConflictError } from '../lib/store.mjs';
+import { Store, RevisionConflictError, RecoveryRequiredError } from '../lib/store.mjs';
 import { emptyStore, toggleTopObject } from '../lib/policy.mjs';
 
 const workspaceTmp = join(dirname(fileURLToPath(import.meta.url)), '..', '.tmp-tests');
@@ -41,28 +41,40 @@ test('serialised atomic updates, CAS conflicts and write-queue resilience', asyn
   reread.dispose();
 });
 
-test('corrupt JSON is backed up on load and never overwritten with empty state on boot', (t) => {
+test('corrupt JSON is backed up on load, keeps writes locked and never overwrites the original', async (t) => {
   const dir = tempStoreDir(t);
   const file = join(dir, 'focused-workspaces.json');
   writeFileSync(file, '{ broken json', 'utf8');
   const store = new Store({ file });
   assert.equal(store.snapshot.rules['d:/a'], undefined);
   assert.ok(store.loadBackupPath && existsSync(store.loadBackupPath), 'backup file created');
+  assert.equal(store.recovery?.code, 'STORE_CORRUPT');
+  assert.equal(store.recoveryRequired, true);
   assert.equal(readFileSync(file, 'utf8'), '{ broken json', 'corrupt original left untouched');
   assert.ok(store.events.some((e) => e.level === 'error'));
+  await assert.rejects(store.update((s) => toggleTopObject(s, 'D:\\A', 'mcp:photoshop', false)), (error) => {
+    assert.ok(error instanceof RecoveryRequiredError);
+    assert.equal(error.code, 'RECOVERY_REQUIRED');
+    return true;
+  });
+  assert.equal(readFileSync(file, 'utf8'), '{ broken json', 'blocked update leaves corrupt original byte-identical');
   store.dispose();
 });
 
-test('field-level corruption drops only broken entries', (t) => {
+test('field-level corruption keeps reads available but requires recovery before any write', async (t) => {
   const dir = tempStoreDir(t);
   const file = join(dir, 'focused-workspaces.json');
   const valid = toggleTopObject(emptyStore(), 'D:\\Good', 'mcp:photoshop', false);
   valid.rules['d:/bad'] = 'not-a-rule';
   writeFileSync(file, JSON.stringify(valid), 'utf8');
+  const before = readFileSync(file, 'utf8');
   const store = new Store({ file });
   assert.deepEqual(store.snapshot.rules['d:/good'].disabledIds, ['mcp:photoshop']);
   assert.equal(store.snapshot.rules['d:/bad'], undefined);
-  assert.ok(store.events.some((e) => e.message.includes('字段格式不合法')));
+  assert.equal(store.recovery?.code, 'STORE_INVALID_DATA');
+  assert.ok(store.events.some((e) => e.message.includes('配置校验失败')));
+  await assert.rejects(store.update((s) => toggleTopObject(s, 'D:\\Other', 'mcp:other', false)), { code: 'RECOVERY_REQUIRED' });
+  assert.equal(readFileSync(file, 'utf8'), before, 'partial validation never rewrites the original');
   store.dispose();
 });
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { h, Section, Badge, Dropdown, Switch } from './common.js';
+import { h, Section, Badge, Dropdown, Switch, InventoryNotice, ConfirmDialog } from './common.js';
 import { parseItemId, isOwnerTopId } from '../../lib/policy.mjs';
 
 function ownerOptions(objects, t, { includeAuto = false } = {}) {
@@ -38,15 +38,19 @@ export function ruleSourceLabel(policy, t) {
   return t('ruleSourceNone');
 }
 
-export function DiagnosticsTab({ data, controller, t }) {
+export function DiagnosticsTab({ data, controller, t, busy = false, error = null }) {
   const manualCount = Object.keys(data.assignments ?? {}).length + (data.standaloneItems ?? []).length;
+  const hasPlan = Boolean(data.plan);
 
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-    data.loadBackupPath ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, `${t('diag.loadBackup')}：${data.loadBackupPath}`) : null,
+    data.recovery ? h(RecoveryCard, { data, controller, t }) : null,
+    !data.recovery && data.loadBackupPath ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, `${t('diag.loadBackup')}：${data.loadBackupPath}`) : null,
     h('div', { className: 'fw-banner fw-banner-info' }, t('diag.globalScopeHint')),
-    h(UnassignedCard, { data, controller, t }),
-    h(ManualCorrectionsCard, { data, controller, t, manualCount }),
-    h(LinksCard, { data, controller, t }),
+    hasPlan ? h(React.Fragment, null,
+      h(UnassignedCard, { data, controller, t }),
+      h(ManualCorrectionsCard, { data, controller, t, manualCount }),
+      h(LinksCard, { data, controller, t }),
+    ) : h(InventoryNotice, { data, controller, t, busy, error }),
     h('div', { className: 'fw-card' },
       h('div', { style: { padding: '4px 12px 12px' } },
         h(Section, {
@@ -56,6 +60,51 @@ export function DiagnosticsTab({ data, controller, t }) {
         ),
       ),
     ),
+  );
+}
+
+function RecoveryCard({ data, controller, t }) {
+  const recovery = data.recovery;
+  const [busy, setBusy] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
+
+  const run = async (method, successText) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await controller[method]();
+      if (res.ok) controller.showToast(successText, 'ok');
+      else controller.showToast(res.message, 'error');
+    } finally {
+      setBusy(false);
+      setConfirming(false);
+    }
+  };
+
+  return h('div', { className: 'fw-card', role: 'alert', 'data-recovery-code': recovery.code },
+    h('div', { className: 'fw-card-head' }, t('diag.recoveryTitle')),
+    h('div', { className: 'fw-card-body', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+      h('div', { className: 'fw-error-text' }, recovery.message),
+      h('div', { className: 'fw-muted', style: { fontSize: 12 } }, t('diag.recoveryHint')),
+      h('div', { className: 'fw-muted fw-mono', style: { overflowWrap: 'anywhere', fontSize: 12 } }, `${t('diag.storagePath')}: ${recovery.storePath || data.storePath}`),
+      recovery.backupPath ? h('div', { className: 'fw-muted fw-mono', style: { overflowWrap: 'anywhere', fontSize: 12 } }, `${t('diag.recoveryBackupPath')}: ${recovery.backupPath}`) : null,
+      h('div', { className: 'fw-row-inline' },
+        recovery.rawAvailable === false ? null : h('a', { className: 'fw-btn fw-btn-sm', href: controller.recoveryUrl('original'), download: true }, t('diag.recoveryOriginalDownload')),
+        recovery.backupPath ? h('a', { className: 'fw-btn fw-btn-sm', href: controller.recoveryUrl('backup'), download: true }, t('diag.recoveryBackupDownload')) : null,
+        h('button', { type: 'button', className: 'fw-btn fw-btn-sm', disabled: busy, onClick: () => { void run('retryLoad', t('diag.recoveryRetrySuccess')); } }, t('diag.recoveryRetry')),
+        recovery.backupPath ? h('button', { type: 'button', className: 'fw-btn fw-btn-sm fw-btn-danger-solid', disabled: busy, onClick: () => setConfirming(true) }, t('diag.recoveryRestore')) : null,
+      ),
+    ),
+    confirming ? h(ConfirmDialog, {
+      title: t('diag.recoveryRestoreConfirmTitle'),
+      body: t('diag.recoveryRestoreConfirmBody'),
+      confirmLabel: t('diag.recoveryRestore'),
+      cancelLabel: t('cancel'),
+      danger: true,
+      onConfirm: () => { void run('restoreBackup', t('diag.recoveryRestoreSuccess')); },
+      onCancel: () => setConfirming(false),
+      t,
+    }) : null,
   );
 }
 

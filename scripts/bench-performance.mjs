@@ -135,7 +135,10 @@ async function runScenario({ libDir, label }) {
       if (name === 'skills') return registry;
       if (name === 'workingDirectory') return { get: (s) => s.header.cwd };
       if (name === 'agents') return { list: () => agents, get: (id) => agents.find((a) => a.id === id) };
-      if (name === 'workspaceRegistry') return { list: () => cwds.map((path, i) => ({ id: `w${i}`, path })) };
+      if (name === 'workspaceRegistry') return {
+        list: () => cwds.map((_, i) => ({ id: `w${i}`, defaultEnvironmentId: `e${i}` })),
+        environments: { mainDirectory: (id) => cwds[Number(id.slice(1))] },
+      };
       if (name === 'agentPresets') {
         return {
           list: async () => { presetsListCalls += 1; return presets; },

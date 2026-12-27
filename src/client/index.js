@@ -31,6 +31,7 @@ const plugin = {
   inject: ['slots', 'locale'],
   apply(ctx) {
     const controller = createController();
+    ctx.effect(() => () => controller.dispose(), `${PACKAGE_ID}: controller`);
 
     ctx.effect(() => {
       const a = ctx.locale.register(NS, { zh: flatZh, en: flatEn });

@@ -1,5 +1,5 @@
 import React from 'react';
-import { h, Switch, Badge, LoadingBlock, ConfirmDialog, Dropdown } from './common.js';
+import { h, Switch, Badge, LoadingBlock, ConfirmDialog, Dropdown, InventoryNotice } from './common.js';
 import { ObjectSwitches } from './object-editor.js';
 import { PresetCreateModal } from './preset-modal.js';
 import { GroupsTab } from './groups-panel.js';
@@ -8,9 +8,12 @@ import { uniquePresetName } from '../../lib/policy.mjs';
 
 export function MainPanel({ controller, t }) {
   const view = React.useSyncExternalStore(controller.state.subscribe, controller.state.getSnapshot);
+  React.useEffect(() => controller.watchInventory(), [controller]);
   React.useEffect(() => {
     if (!view.data && view.status === 'idle') controller.load(false).catch(() => {});
   }, [controller, view.data, view.status]);
+  const inventory = view.data?.inventory;
+  const hasPlanNotice = Boolean(view.data?.plan) && (view.refreshing || inventory?.status === 'refreshing' || inventory?.stale);
 
   const tabs = [
     ['presets', t('presets.title')],
@@ -40,7 +43,7 @@ export function MainPanel({ controller, t }) {
           h('button', {
             type: 'button', className: 'fw-btn fw-btn-sm', disabled: view.refreshing,
             onClick: () => controller.load(true).catch(() => {}),
-          }, t('refresh')),
+          }, view.refreshing ? t('inventory.refreshingShort') : t('refresh')),
         ),
       ),
     ),
@@ -53,7 +56,8 @@ export function MainPanel({ controller, t }) {
       }, label)),
     ),
     h('div', { className: 'fw-page-body', role: 'tabpanel', id: `fw-panel-${view.mainTab}`, 'aria-labelledby': `fw-tab-${view.mainTab}` },
-      view.error && view.data ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert', style: { marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
+      hasPlanNotice ? h('div', { style: { marginBottom: 10 } }, h(InventoryNotice, { data: view.data, controller, t, busy: view.refreshing })) : null,
+      view.error && view.data?.plan ? h('div', { className: 'fw-banner fw-banner-error', role: 'alert', style: { marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
         h('span', null, view.error),
         h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: () => controller.load(true).catch(() => {}) }, t('retry')),
       ) : null,
@@ -67,8 +71,8 @@ export function MainPanel({ controller, t }) {
         onRetry: () => controller.load(false).catch(() => {}), retryLabel: t('retry'),
       }) : null,
       view.data && view.mainTab === 'presets' ? h(PresetsTab, { data: view.data, view, controller, t }) : null,
-      view.data && view.mainTab === 'groups' ? h(GroupsTab, { data: view.data, controller, t }) : null,
-      view.data && view.mainTab === 'diag' ? h(DiagnosticsTab, { data: view.data, controller, t }) : null,
+      view.data && view.mainTab === 'groups' ? h(GroupsTab, { data: view.data, controller, t, busy: view.refreshing, error: view.error }) : null,
+      view.data && view.mainTab === 'diag' ? h(DiagnosticsTab, { data: view.data, controller, t, busy: view.refreshing, error: view.error }) : null,
     ),
   );
 }
@@ -88,6 +92,7 @@ function PresetsTab({ data, view, controller, t }) {
   const selectedId = view.selectedPresetId ?? data.presets[0]?.id ?? null;
   const selected = data.presets.find((p) => p.id === selectedId) ?? data.presets[0] ?? null;
   const drafts = view.presetDrafts ?? {};
+  const hasPlan = Boolean(data.plan);
 
   const draftFor = (p) => drafts[p.id] ?? { name: p.name, disabledIds: p.disabledIds };
   const dirtyFor = (p) => isDraftDirty(draftFor(p), p);
@@ -119,7 +124,7 @@ function PresetsTab({ data, view, controller, t }) {
                     p.name,
                     dirty ? h(Badge, { tone: 'warn', style: { marginLeft: 6 } }, t('unsaved')) : null,
                   ),
-                  h('div', { className: 'fw-muted', style: { fontSize: 12 } }, `${p.disabledIds.length} ${t('itemsUnit')}`),
+                  h('div', { className: 'fw-muted', style: { fontSize: 12 } }, `${p.disabledIds.length} ${hasPlan ? t('itemsUnit') : t('inventory.savedRecords')}`),
                 ),
                 h(Badge, { tone: 'muted', title: t('presets.boundDirs') }, String(boundCount)),
               );
@@ -135,7 +140,7 @@ function PresetsTab({ data, view, controller, t }) {
         onCopyAsNew: () => setCreateModal({
           initialSource: 'copy', initialSourceId: selected.id, defaultName: `${selected.name} ${t('presets.copySuffix')}`,
         }),
-        data, controller, t,
+        data, controller, t, busy: view.refreshing, error: view.error,
       }) : h('div', { className: 'fw-card fw-card-body fw-muted' }, t('presets.selectHintRight')),
     ),
     createModal ? h(PresetCreateModal, {
@@ -146,7 +151,7 @@ function PresetsTab({ data, view, controller, t }) {
   );
 }
 
-function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAsNew, data, controller, t }) {
+function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAsNew, data, controller, t, busy = false, error = null }) {
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [bindDir, setBindDir] = React.useState('');
 
@@ -239,21 +244,23 @@ function PresetEditor({ preset, draft, dirty, onDraftChange, onDiscard, onCopyAs
       ),
     ),
 
-    h('div', { className: 'fw-card' },
-      h('div', { className: 'fw-card-body' },
-        h(ObjectSwitches, {
-          data,
-          disabledIds: draftIds,
-          onToggleObject: toggleDraft,
-          onGroupBatch: toggleGroupDraft,
-          t,
-          showGroupSwitch: true,
-          groupSwitchTitle: t('presets.groupDraftHint'),
-          initialView: 'group',
-          filterLabelKey: 'filter.onlyDisabled',
-        }),
-      ),
-    ),
+    data.plan
+      ? h('div', { className: 'fw-card' },
+          h('div', { className: 'fw-card-body' },
+            h(ObjectSwitches, {
+              data,
+              disabledIds: draftIds,
+              onToggleObject: toggleDraft,
+              onGroupBatch: toggleGroupDraft,
+              t,
+              showGroupSwitch: true,
+              groupSwitchTitle: t('presets.groupDraftHint'),
+              initialView: 'group',
+              filterLabelKey: 'filter.onlyDisabled',
+            }),
+          ),
+        )
+      : h(InventoryNotice, { data, controller, t, busy, error }),
 
     confirmDelete ? h(ConfirmDialog, {
       title: t('presets.deleteConfirmTitle'),

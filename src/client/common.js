@@ -434,6 +434,37 @@ export function LoadingBlock({ text = 'Loading…', hint, error, onRetry, retryL
   );
 }
 
+/** Shared inventory availability state: never present an unfinished scan as empty data. */
+export function InventoryNotice({ data, controller, t, busy = false, error = null }) {
+  const inventory = data?.inventory ?? {};
+  const status = inventory.status ?? (data?.plan ? 'ready' : 'pending');
+  const retry = () => { controller.load(true).catch(() => {}); };
+  if (!data?.plan) {
+    if ((status === 'error' || error) && !busy) {
+      const detail = inventory.error || error;
+      return h('div', { className: 'fw-card fw-card-body' },
+        h('div', { className: 'fw-banner fw-banner-error', role: 'alert' }, t('inventory.failed')),
+        detail ? h('div', { className: 'fw-muted fw-mono', style: { fontSize: 12, overflowWrap: 'anywhere' } }, detail) : null,
+        h('div', null, h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: retry }, t('retry'))),
+      );
+    }
+    return h('div', { className: 'fw-card fw-card-body' },
+      h('div', { style: { fontSize: 13, fontWeight: 500 } }, t('inventory.loading')),
+      h(LoadingBlock, { text: t('inventory.loading'), hint: t('inventory.pendingHint') }),
+    );
+  }
+  if (busy || status === 'refreshing') {
+    return h('div', { className: 'fw-banner fw-banner-info', role: 'status' }, t('inventory.updating'));
+  }
+  if (inventory.stale || error) {
+    return h('div', { className: 'fw-banner fw-banner-warn', role: 'status', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 } },
+      h('span', null, t('inventory.incomplete')),
+      h('button', { type: 'button', className: 'fw-btn fw-btn-sm', onClick: retry }, t('retry')),
+    );
+  }
+  return null;
+}
+
 /** Single floating toast host (rendered once on shell.overlay) so layout never shifts. */
 export function ToastHost({ controller, t }) {
   const view = React.useSyncExternalStore(controller.state.subscribe, controller.state.getSnapshot);

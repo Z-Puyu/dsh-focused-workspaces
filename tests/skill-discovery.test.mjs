@@ -70,7 +70,10 @@ test('collector keeps disabled skills in the inventory by reading the unwrapped 
       if (name === 'skills') return registry;
       if (name === 'systemPrompt') return { assemble: async () => ({ tools: [], sections: [], contexts: [] }) };
       if (name === 'agents') return { list: () => [], get: () => undefined };
-      if (name === 'workspaceRegistry') return { list: () => [{ id: 'w-foo', title: 'Foo', path: 'D:\\Foo' }] };
+      if (name === 'workspaceRegistry') return {
+        list: () => [{ id: 'w-foo', title: 'Foo', defaultEnvironmentId: 'e-foo' }],
+        environments: { mainDirectory: () => 'D:\\Foo' },
+      };
       return undefined;
     },
     on() { return () => {}; },
@@ -121,7 +124,10 @@ test('collector enumerates preset scopes even when no agent is alive', async () 
     get(name) {
       if (name === 'skills') return registry;
       if (name === 'systemPrompt') return { assemble: async () => ({ tools: [], sections: [], contexts: [] }) };
-      if (name === 'workspaceRegistry') return { list: () => [{ id: 'w1', title: 'W', path: 'D:\\W' }] };
+      if (name === 'workspaceRegistry') return {
+        list: () => [{ id: 'w1', title: 'W', defaultEnvironmentId: 'e1' }],
+        environments: { mainDirectory: () => 'D:\\W' },
+      };
       if (name === 'agentPresets') {
         return {
           list: async () => [{ id: 'standard' }, { id: 'cordis' }],

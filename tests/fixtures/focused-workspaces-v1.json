@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "revision": 42,
+  "settings": {
+    "agentTool": false
+  },
+  "rules": {
+    "d:/projects/alpha": {
+      "kind": "preset",
+      "presetId": "p-1"
+    },
+    "d:/projects/beta": {
+      "kind": "custom",
+      "disabledIds": [
+        "bundle:demo-plugin",
+        "mcp:demo",
+        "skill:standalone"
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "p-1",
+      "name": "写作",
+      "disabledIds": [
+        "bundle:demo-plugin",
+        "mcp:demo",
+        "skill:standalone"
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "g-1",
+      "name": "开发",
+      "memberIds": [
+        "bundle:demo-plugin",
+        "mcp:demo"
+      ],
+      "order": 100
+    },
+    {
+      "id": "g-2",
+      "name": "研究",
+      "memberIds": [
+        "skill:standalone"
+      ],
+      "order": 200
+    }
+  ],
+  "standaloneItems": [
+    "item:tool:solo"
+  ],
+  "assignments": {
+    "item:tool:orphan": "bundle:demo-plugin"
+  },
+  "links": {
+    "mcp:demo": "independent",
+    "skill:standalone": "bundle:demo-plugin"
+  }
+}

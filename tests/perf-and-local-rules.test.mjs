@@ -129,7 +129,10 @@ test('skill inventory uses uncached collectFresh, suppresses inventory watcher o
     get(name) {
       if (name === 'skills') return registry;
       if (name === 'systemPrompt') return { assemble: async () => ({ tools: [], sections: [], contexts: [] }) };
-      if (name === 'workspaceRegistry') return { list: () => [{ id: 'w1', path: 'D:\\W1' }, { id: 'w2', path: 'D:\\W2' }] };
+      if (name === 'workspaceRegistry') return {
+        list: () => [{ id: 'w1', defaultEnvironmentId: 'e1' }, { id: 'w2', defaultEnvironmentId: 'e2' }],
+        environments: { mainDirectory: (id) => (id === 'e1' ? 'D:\\W1' : 'D:\\W2') },
+      };
       if (name === 'agentPresets') {
         return {
           list: async () => { presetListCalls += 1; return [{ id: 'p1' }, { id: 'p2' }]; },
@@ -215,7 +218,10 @@ test('runtime narrowing reads only live agents through cached snapshots; startin
       if (name === 'skills') return registry;
       if (name === 'workingDirectory') return { get: (session) => session.header.cwd };
       if (name === 'agents') return { list: () => liveAgents, get: (id) => liveAgents.find((a) => a.id === id) };
-      if (name === 'workspaceRegistry') return { list: () => cwds.map((path, i) => ({ id: `w${i}`, path })) };
+      if (name === 'workspaceRegistry') return {
+        list: () => cwds.map((_, i) => ({ id: `w${i}`, defaultEnvironmentId: `e${i}` })),
+        environments: { mainDirectory: (id) => cwds[Number(id.slice(1))] },
+      };
       if (name === 'agentPresets') {
         return {
           list: async () => presets,
@@ -282,7 +288,10 @@ test('runtime preload with no live agents reads only one cached global catalog a
       if (name === 'skills') return registry;
       if (name === 'agents') return { list: () => [], get: () => undefined };
       if (name === 'systemPrompt') return { assemble: async () => ({ tools: [], sections: [], contexts: [] }) };
-      if (name === 'workspaceRegistry') return { list: () => Array.from({ length: 20 }, (_, i) => ({ id: `w${i}`, path: `D:\\W${i}` })) };
+      if (name === 'workspaceRegistry') return {
+        list: () => Array.from({ length: 20 }, (_, i) => ({ id: `w${i}`, defaultEnvironmentId: `e${i}` })),
+        environments: { mainDirectory: (id) => `D:\\W${Number(id.slice(1))}` },
+      };
       return undefined;
     },
     on() { return () => {}; },
